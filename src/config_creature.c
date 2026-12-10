@@ -396,8 +396,25 @@ void check_and_auto_fix_stats(void)
 }
 
 
+/* Config-only values, deliberately outside the serialized Game structure. */
+static unsigned char creature_entrance_levels[CREATURE_TYPES_MAX];
+
+unsigned char get_creature_entrance_level(ThingModel crmodel)
+{
+    if (crmodel < 0 || crmodel >= CREATURE_TYPES_MAX)
+        return 0;
+    return creature_entrance_levels[crmodel];
+}
+
+void set_creature_entrance_level(ThingModel crmodel, unsigned char level)
+{
+    if (crmodel >= 0 && crmodel < CREATURE_TYPES_MAX && level <= CREATURE_MAX_LEVEL)
+        creature_entrance_levels[crmodel] = level;
+}
+
 void init_creature_model_stats(ThingModel crmodel)
 {
+    set_creature_entrance_level(crmodel, 0);
     int n;
     struct CreatureModelConfig *crconf = creature_stats_get(crmodel);
     // Attributes block.

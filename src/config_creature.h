@@ -442,6 +442,8 @@ struct CreatureModelConfig *creature_stats_get(ThingModel crconf_idx);
 struct CreatureModelConfig *creature_stats_get_from_thing(const struct Thing *thing);
 TbBool creature_stats_invalid(const struct CreatureModelConfig *crconf);
 void check_and_auto_fix_stats(void);
+unsigned char get_creature_entrance_level(ThingModel crmodel);
+void set_creature_entrance_level(ThingModel crmodel, unsigned char level);
 void init_creature_model_stats(ThingModel crmodel);
 void init_all_creature_model_stats(void);
 void init_creature_model_graphics(void);

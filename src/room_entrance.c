@@ -48,7 +48,7 @@ extern "C" {
 }
 #endif
 /******************************************************************************/
-struct Thing *create_creature_at_entrance(struct Room * room, ThingModel crkind)
+static struct Thing *create_creature_at_entrance_internal(struct Room * room, ThingModel crkind, TbBool from_pool)
 {
     struct Coord3d pos;
     pos.x.val = room->central_stl_x;
@@ -62,7 +62,12 @@ struct Thing *create_creature_at_entrance(struct Room * room, ThingModel crkind)
     struct Dungeon* dungeon = get_dungeon(room->owner);
     if (!dungeon_invalid(dungeon))
     {
-        if (dungeon->creature_entrance_level > 0)
+        unsigned char entrance_level = from_pool ? get_creature_entrance_level(crkind) : 0;
+        if (entrance_level > 0)
+        {
+            set_creature_level(creatng, entrance_level - 1);
+        }
+        else if (dungeon->creature_entrance_level > 0)
         {
             set_creature_level(creatng, dungeon->creature_entrance_level);
         }
@@ -93,6 +98,11 @@ struct Thing *create_creature_at_entrance(struct Room * room, ThingModel crkind)
         set_start_state(creatng);
     }
     return creatng;
+}
+
+struct Thing *create_creature_at_entrance(struct Room * room, ThingModel crkind)
+{
+    return create_creature_at_entrance_internal(room, crkind, false);
 }
 
 TbBool generation_due_for_dungeon(struct Dungeon * dungeon)
@@ -323,7 +333,7 @@ TbBool generate_creature_at_random_entrance(struct Dungeon * dungeon, ThingModel
         ERRORLOG("Could not get a random entrance for player %d",(int)dungeon->owner);
         return false;
     }
-    struct Thing* creatng = create_creature_at_entrance(room, crmodel);
+    struct Thing* creatng = create_creature_at_entrance_internal(room, crmodel, true);
     if (thing_is_invalid(creatng)) {
         return false;
     }

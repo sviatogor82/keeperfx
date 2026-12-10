@@ -138,6 +138,7 @@ const struct NamedCommand creatmodel_attraction_commands[] = {
   {"BASEENTRANCESCORE",  3},
   {"SCAVENGEREQUIREMENT",4},
   {"TORTURETIME",        5},
+  {"ENTRANCELEVEL",      6},
   {NULL,                 0},
   };
 
@@ -1056,6 +1057,23 @@ TbBool parse_creaturemodel_attraction_blocks(long crtr_model,char *buf,long len,
             k = atoi(word_buf);
             crconf->torture_break_time = k;
             n++;
+          }
+          if (n < 1)
+          {
+            CONFWRNLOG("Incorrect value of \"%s\" parameter in [%s] block of %s file.",
+                COMMAND_TEXT(cmd_num), block_name, config_textname);
+          }
+          break;
+      case 6: // ENTRANCELEVEL
+          if (get_conf_parameter_single(buf,&pos,len,word_buf,sizeof(word_buf)) > 0)
+          {
+            char *end;
+            long level = strtol(word_buf, &end, 10);
+            if (end != word_buf && *end == '\0' && level >= 0 && level <= CREATURE_MAX_LEVEL)
+            {
+              set_creature_entrance_level(crtr_model, (unsigned char)level);
+              n++;
+            }
           }
           if (n < 1)
           {
