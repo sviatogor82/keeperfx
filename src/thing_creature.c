@@ -7711,6 +7711,8 @@ TbBool grow_up_creature(struct Thing *thing, ThingModel grow_up_model, CrtrExpLe
     {
         set_creature_level(newtng, grow_up_level - 1);
     }
+    creature_control_get_from_thing(newtng)->creature_control_flags |=
+        creature_control_get_from_thing(thing)->creature_control_flags & CCFlg_TempleReward;
     transfer_creature_data_and_gold(thing, newtng); // Transfer the blood type, creature name, kill count, joined age and carried gold to the new creature.
     update_creature_health_to_max(newtng);
     struct CreatureControl *cctrl = creature_control_get_from_thing(newtng);

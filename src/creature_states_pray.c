@@ -208,6 +208,7 @@ TbBool summon_creature(long model, struct Coord3d *pos, long owner, CrtrExpLevel
     internal_set_thing_state(thing, CrSt_CreatureBeingSummoned);
     thing->movement_flags |= TMvF_BeingSacrificed;
     struct CreatureControl* cctrl = creature_control_get_from_thing(thing);
+    cctrl->creature_control_flags |= CCFlg_TempleReward;
     cctrl->sacrifice.animation_duration = 48;
     return true;
 }

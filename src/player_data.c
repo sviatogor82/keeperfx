@@ -323,6 +323,9 @@ void set_player_ally_locked(PlayerNumber plyr_idx, PlayerNumber ally_idx, TbBool
 void set_player_state(struct PlayerInfo *player, short nwrk_state, int32_t chosen_kind)
 {
   SYNCDBG(6,"Player %d state %s to %s",(int)player->id_number,player_state_code_name(player->work_state),player_state_code_name(nwrk_state));
+  if (player->work_state == PSt_PlaceTrap || player->work_state == PSt_PlaceDoor ||
+      nwrk_state == PSt_PlaceTrap || nwrk_state == PSt_PlaceDoor)
+      player->cursor_button_down = 0;
   // Selecting the same state again - update only 2nd parameter
   if (player->work_state == nwrk_state)
   {

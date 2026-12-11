@@ -139,6 +139,7 @@ const struct NamedCommand creatmodel_attraction_commands[] = {
   {"SCAVENGEREQUIREMENT",4},
   {"TORTURETIME",        5},
   {"ENTRANCELEVEL",      6},
+  {"IGNOREATTRACTIONLIMIT", 7},
   {NULL,                 0},
   };
 
@@ -1082,6 +1083,17 @@ TbBool parse_creaturemodel_attraction_blocks(long crtr_model,char *buf,long len,
             CONFWRNLOG("Incorrect value of \"%s\" parameter in [%s] block of %s file.",
                 COMMAND_TEXT(cmd_num), block_name, config_textname);
           }
+          break;
+      case 7: // IGNOREATTRACTIONLIMIT
+          if (get_conf_parameter_single(buf,&pos,len,word_buf,sizeof(word_buf)) > 0)
+          {
+              if (strcmp(word_buf, "0") == 0 || strcmp(word_buf, "1") == 0)
+              {
+                  set_creature_ignore_attraction_limit(crtr_model, word_buf[0] == '1');
+                  n++;
+              }
+          }
+          if (n < 1) CONFWRNLOG("IgnoreAttractionLimit must be 0 or 1.");
           break;
       case ccr_comment:
           break;

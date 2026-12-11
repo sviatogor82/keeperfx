@@ -242,9 +242,6 @@ TbBool can_scavenge_creature_from_pool(const struct Dungeon * dungeon, ThingMode
     if (!creature_will_generate_for_dungeon(dungeon, crtr_kind)) {
         return false;
     }
-    if (dungeon->num_active_creatrs >= dungeon->max_creatures_attracted) {
-        return false;
-    }
     return true;
 }
 

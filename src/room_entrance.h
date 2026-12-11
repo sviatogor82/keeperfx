@@ -34,6 +34,7 @@ extern "C" {
 
 #pragma pack()
 /******************************************************************************/
+long count_creatures_for_attraction_limit(const struct Dungeon *dungeon);
 TbBool generation_due_for_dungeon(struct Dungeon * dungeon);
 
 void process_entrance_generation(void);

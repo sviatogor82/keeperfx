@@ -125,6 +125,24 @@ TbBool generation_due_for_dungeon(struct Dungeon * dungeon)
     return false;
 }
 
+long count_creatures_for_attraction_limit(const struct Dungeon *dungeon)
+{
+    long count = 0;
+    unsigned long visited = 0;
+    ThingIndex idx = dungeon->creatr_list_start;
+    while (idx != 0 && visited++ < CREATURES_COUNT)
+    {
+        struct Thing *thing = thing_get(idx);
+        if (thing_is_invalid(thing)) break;
+        struct CreatureControl *ctrl = creature_control_get_from_thing(thing);
+        if (!(ctrl->creature_state_flags & (TF2_Spectator | TF2_SummonedCreature)) &&
+            !(ctrl->creature_control_flags & CCFlg_TempleReward) &&
+            !get_creature_ignore_attraction_limit(thing->model)) count++;
+        idx = ctrl->players_next_creature_idx;
+    }
+    return count;
+}
+
 TbBool generation_available_to_dungeon(const struct Dungeon * dungeon)
 {
     SYNCDBG(9,"Starting");
@@ -132,7 +150,7 @@ TbBool generation_available_to_dungeon(const struct Dungeon * dungeon)
         return false;
     if (((game.conf.rules[game.armageddon_caster_idx].magic.armageddon_count_down + game.armageddon_cast_turn) > get_gameturn()) && (game.armageddon_cast_turn > 0)) //No new creatures during armageddon
         return false;
-    return ((long)dungeon->num_active_creatrs < (long)dungeon->max_creatures_attracted);
+    return true; // Model-specific limit is checked when selecting a creature.
 }
 
 long calculate_attractive_room_quantity(RoomKind room_kind, PlayerNumber plyr_idx, int crmodel)
@@ -197,6 +215,7 @@ long count_player_available_creatures_of_model(PlayerNumber plyr_idx, ThingModel
 {
     struct Dungeon *dungeon = get_dungeon(plyr_idx);
     long count = 0;
+    long exempt = 0;
     for (ThingModel i = 0; i < CREATURE_TYPES_MAX; i++)
     {
         if (!creature_model_matches_model(i, plyr_idx, crmodel))
@@ -204,10 +223,11 @@ long count_player_available_creatures_of_model(PlayerNumber plyr_idx, ThingModel
 
         if (creature_will_generate_for_dungeon(dungeon, i))
         {
-            count+= game.pool.crtr_kind[i];
+            if (get_creature_ignore_attraction_limit(i)) exempt += game.pool.crtr_kind[i];
+            else count += game.pool.crtr_kind[i];
         }
     }
-    return min(count, dungeon->max_creatures_attracted - (long)dungeon->num_active_creatrs);
+    return exempt + min(count, max(0, dungeon->max_creatures_attracted - count_creatures_for_attraction_limit(dungeon)));
 }
 
 TbBool creature_will_generate_for_dungeon(const struct Dungeon * dungeon, ThingModel crmodel)
@@ -218,6 +238,9 @@ TbBool creature_will_generate_for_dungeon(const struct Dungeon * dungeon, ThingM
         SYNCDBG(11, "The %s is not in pool", creature_code_name(crmodel));
         return false;
     }
+
+    if (!get_creature_ignore_attraction_limit(crmodel) &&
+        count_creatures_for_attraction_limit(dungeon) >= dungeon->max_creatures_attracted) return false;
 
     // Not allowed creatures can never be attracted
     if (!dungeon->creature_allowed[crmodel]) {

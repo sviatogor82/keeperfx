@@ -44,6 +44,8 @@
 #include "map_utils.h"
 #include "room_workshop.h"
 #include "cursor_tag.h"
+#include "config_trapdoor.h"
+#include "thing_traps.h"
 #include "engine_render.h"
 #include "config_settings.h"
 #include "post_inc.h"
@@ -645,50 +647,76 @@ TbBool process_dungeon_control_packet_sell_operation(long plyr_idx)
     return true;
 }
 
+// Use the existing cursor rectangle and normal placement checks for each cell.
+static TbBool process_mass_trap_door(long plyr_idx, TbBool door)
+{
+    struct PlayerInfo *player = get_player(plyr_idx);
+    struct Packet *pckt = get_packet_direct(player->packet_num);
+    TbBool full = door || !get_trap_model_stats(player->chosen_trap_kind)->place_on_subtile;
+    ThingModel model = door ? player->chosen_door_kind : player->chosen_trap_kind;
+    player->full_slab_cursor = full;
+    if (!(pckt->control_flags & PCtr_MapCoordsValid) || (pckt->control_flags & PCtr_RBtnClick))
+    {
+        if (pckt->control_flags & (PCtr_LBtnRelease | PCtr_RBtnClick)) player->cursor_button_down = 0;
+        return false;
+    }
+    MapSubtlCoord x = coord_subtile(pckt->pos_x), y = coord_subtile(pckt->pos_y);
+    if (pckt->control_flags & PCtr_LBtnClick)
+    {
+        player->cursor_clicked_subtile_x = x;
+        player->cursor_clicked_subtile_y = y;
+        player->cursor_button_down = 1;
+        unset_packet_control(pckt, PCtr_LBtnClick);
+    }
+    if (!player->cursor_button_down)
+    {
+        if (door) tag_cursor_blocks_place_door(plyr_idx, x, y);
+        else tag_cursor_blocks_place_trap(plyr_idx, x, y, full, model);
+        return false;
+    }
+    int step = full ? STL_PER_SLB : 1;
+    int ax = player->cursor_clicked_subtile_x, ay = player->cursor_clicked_subtile_y;
+    int left = min(ax,x)/step*step, right = max(ax,x)/step*step;
+    int top = min(ay,y)/step*step, bottom = max(ay,y)/step*step;
+    TbBool release = (pckt->control_flags & PCtr_LBtnRelease) != 0;
+    TbBool any = false, placed = false;
+    for (int sy = top; sy <= bottom; sy += step)
+    {
+        for (int sx = left; sx <= right; sx += step)
+        {
+            if (!(door ? is_door_placeable(plyr_idx, model) : is_trap_placeable(plyr_idx, model))) break;
+            int cx = sx + step/2, cy = sy + step/2;
+            TbBool allowed = door ? tag_cursor_blocks_place_door(plyr_idx,cx,cy) : can_place_trap_on(plyr_idx,cx,cy,model);
+            if (!allowed) continue;
+            any = true;
+            if (release)
+            {
+                if (door) placed |= packet_place_door(cx,cy,plyr_idx,model,true) != 0;
+                else placed |= player_place_trap_at(cx,cy,plyr_idx,model);
+            }
+        }
+    }
+    if (is_my_player(player) && !game_is_busy_doing_gui() && game.small_map_state != 2)
+    {
+        player->render_roomspace.is_roomspace_a_box = true;
+        player->render_roomspace.render_roomspace_as_box = true;
+        player->render_roomspace.is_roomspace_a_single_subtile = !full;
+        draw_map_volume_box(subtile_coord(left,0),subtile_coord(top,0),
+            subtile_coord(right+step,0),subtile_coord(bottom+step,0),
+            floor_height_for_volume_box(plyr_idx,subtile_slab(x),subtile_slab(y)),any);
+    }
+    if (release)
+    {
+        player->cursor_button_down = 0;
+        unset_packet_control(pckt, PCtr_LBtnRelease);
+        if (!placed && is_my_player(player)) play_non_3d_sample(119);
+    }
+    return placed;
+}
+
 TbBool process_dungeon_control_packet_dungeon_place_trap(long plyr_idx)
 {
-    struct PlayerInfo* player = get_player(plyr_idx);
-    struct Packet* pckt = get_packet_direct(player->packet_num);
-    MapCoord x = (pckt->pos_x);
-    MapCoord y = (pckt->pos_y);
-    MapSubtlCoord stl_x = coord_subtile(x);
-    MapSubtlCoord stl_y = coord_subtile(y);
-
-    if ((pckt->control_flags & PCtr_MapCoordsValid) == 0)
-    {
-        if (((pckt->control_flags & PCtr_LBtnRelease) != 0) && (player->cursor_button_down != 0))
-        {
-            player->cursor_button_down = 0;
-            unset_packet_control(pckt, PCtr_LBtnRelease);
-        }
-        return false;
-    }
-    struct TrapConfigStats *trapst = get_trap_model_stats(player->chosen_trap_kind);
-    player->full_slab_cursor = (trapst->place_on_subtile == false);
-    long i = tag_cursor_blocks_place_trap(player->id_number, stl_x, stl_y, player->full_slab_cursor, player->chosen_trap_kind);
-    if ((pckt->control_flags & PCtr_LBtnClick) == 0)
-    {
-        if (((pckt->control_flags & PCtr_LBtnRelease) != 0) && (player->cursor_button_down != 0))
-        {
-            player->cursor_button_down = 0;
-            unset_packet_control(pckt, PCtr_LBtnRelease);
-        }
-        return false;
-    }
-    if (i == 0)
-    {
-        if (is_my_player(player))
-            play_non_3d_sample(119);
-        unset_packet_control(pckt, PCtr_LBtnClick);
-        return false;
-    }
-    if (!player_place_trap_at(stl_x, stl_y, plyr_idx, player->chosen_trap_kind))
-    {
-        unset_packet_control(pckt, PCtr_LBtnClick);
-        return false;
-    }
-    unset_packet_control(pckt, PCtr_LBtnClick);
-    return true;
+    return process_mass_trap_door(plyr_idx, false);
 }
 
 TbBool process_dungeon_control_packet_clicks(long plyr_idx)
@@ -848,28 +876,8 @@ TbBool process_dungeon_control_packet_clicks(long plyr_idx)
             process_dungeon_control_packet_dungeon_place_trap(plyr_idx);
             break;
         case PSt_PlaceDoor:
-        {
-            if ((pckt->control_flags & PCtr_MapCoordsValid) != 0)
-            {
-                player->full_slab_cursor = 1;
-                // Make the frame around active slab
-                i = tag_cursor_blocks_place_door(player->id_number, stl_x, stl_y);
-                if ((pckt->control_flags & PCtr_LBtnClick) != 0)
-                {
-                    packet_place_door(stl_x, stl_y, player->id_number, player->chosen_door_kind, i);
-                }
-                unset_packet_control(pckt, PCtr_LBtnClick);
-            }
-            if ((pckt->control_flags & PCtr_LBtnRelease) != 0)
-            {
-                if (player->cursor_button_down != 0)
-                {
-                    player->cursor_button_down = 0;
-                    unset_packet_control(pckt, PCtr_LBtnRelease);
-                }
-            }
+            process_mass_trap_door(plyr_idx, true);
             break;
-        }
         case PST_CastPowerOnTarget:
             if (thing_is_invalid(thing))
             {

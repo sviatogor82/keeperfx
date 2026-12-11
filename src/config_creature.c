@@ -397,6 +397,15 @@ void check_and_auto_fix_stats(void)
 
 
 /* Config-only values, deliberately outside the serialized Game structure. */
+static TbBool ignore_attraction_limit[CREATURE_TYPES_MAX];
+TbBool get_creature_ignore_attraction_limit(ThingModel model)
+{
+    return model > 0 && model < CREATURE_TYPES_MAX && ignore_attraction_limit[model];
+}
+void set_creature_ignore_attraction_limit(ThingModel model, TbBool value)
+{
+    if (model > 0 && model < CREATURE_TYPES_MAX) ignore_attraction_limit[model] = value;
+}
 static unsigned char creature_entrance_levels[CREATURE_TYPES_MAX];
 
 unsigned char get_creature_entrance_level(ThingModel crmodel)
@@ -415,6 +424,7 @@ void set_creature_entrance_level(ThingModel crmodel, unsigned char level)
 void init_creature_model_stats(ThingModel crmodel)
 {
     set_creature_entrance_level(crmodel, 0);
+    set_creature_ignore_attraction_limit(crmodel, false);
     int n;
     struct CreatureModelConfig *crconf = creature_stats_get(crmodel);
     // Attributes block.

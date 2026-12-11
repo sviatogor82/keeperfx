@@ -80,6 +80,7 @@ enum CreatureControlFlags {
     CCFlg_MoveX         = 0x40,
     CCFlg_MoveY         = 0x80,
     CCFlg_MoveZ         = 0x100,
+    CCFlg_TempleReward  = 0x200,
 };
 
 /* The creature will not move if any of these flags are set. */
