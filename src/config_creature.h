@@ -279,7 +279,7 @@ struct CreatureModelConfig {
     short gold_hold;
     short training_cost;
     short scavenger_cost;
-    short scavenge_require;
+    unsigned short scavenge_require;
     unsigned char scavenge_value;
     unsigned long to_level[CREATURE_MAX_LEVEL];
     unsigned char base_speed;

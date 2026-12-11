@@ -239,7 +239,7 @@ TbBool can_scavenge_creature_from_pool(const struct Dungeon * dungeon, ThingMode
 {
     SYNCDBG(11, "Starting for creature kind %s", creature_code_name(crtr_kind));
 
-    if (game.pool.crtr_kind[crtr_kind] <= 0) {
+    if (!creature_will_generate_for_dungeon(dungeon, crtr_kind)) {
         return false;
     }
     if (dungeon->num_active_creatrs >= dungeon->max_creatures_attracted) {
@@ -440,7 +440,7 @@ TbBool process_scavenge_creature_from_level(struct Thing *scavtng, struct Thing 
         }
     }
     long scavpts = calculate_correct_creature_scavenge_required(scavtng, calltng->owner);
-    if ((scavpts << 8) < calldngn->scavenge_turn_points[calltng->model])
+    if (((int64_t)scavpts * 256) < calldngn->scavenge_turn_points[calltng->model])
     {
         SYNCDBG(8,"The %s index %d owner %d accumulated enough points to turn to scavenger",thing_model_name(scavtng),(int)scavtng->index,(int)scavtng->owner);
         if (turn_creature_to_scavenger(scavtng, calltng))
@@ -460,8 +460,9 @@ TbBool creature_scavenge_from_creature_pool(struct Thing *calltng)
         WARNLOG("Room %s owned by player %d is bad work place for %s index %d owner %d",room_code_name(room->kind),(int)room->owner,thing_model_name(calltng),(int)calltng->index,(int)calltng->owner);
         return false;
     }
-    if (game.pool.crtr_kind[calltng->model] <= 0) {
-        ERRORLOG("Tried to generate %s but it is not in pool",thing_model_name(calltng));
+    struct Dungeon* dungeon = get_dungeon(calltng->owner);
+    if (!can_scavenge_creature_from_pool(dungeon, calltng->model)) {
+        SYNCDBG(7,"Scavenge creature %s from pool is not allowed",thing_model_name(calltng));
         return false;
     }
     if ( !find_random_valid_position_for_thing_in_room(calltng, room, &pos) ) {
@@ -483,10 +484,13 @@ TbBool creature_scavenge_from_creature_pool(struct Thing *calltng)
         ERRORLOG("Could not remove %s from pool",thing_model_name(calltng));
         return false;
     }
-    {
-        struct Dungeon* dungeon = get_dungeon(calltng->owner);
-        dungeon->creatures_scavenge_gain++;
-    }
+    unsigned char entrance_level = get_creature_entrance_level(calltng->model);
+    if (entrance_level > 0)
+        set_creature_level(scavtng, entrance_level - 1);
+    else if (dungeon->creature_entrance_level > 0)
+        set_creature_level(scavtng, dungeon->creature_entrance_level);
+    mark_creature_joined_dungeon(scavtng);
+    dungeon->creatures_scavenge_gain++;
     internal_set_thing_state(scavtng, CrSt_CreatureScavengedReappear);
     return true;
 }
@@ -496,7 +500,7 @@ TbBool process_scavenge_creature_from_pool(struct Thing *calltng, long work_valu
     struct Dungeon* calldngn = get_dungeon(calltng->owner);
     calldngn->scavenge_turn_points[calltng->model] += work_value;
     long scavpts = calculate_correct_creature_scavenge_required(calltng, calltng->owner);
-    if ((scavpts << 8) < calldngn->scavenge_turn_points[calltng->model])
+    if (((int64_t)scavpts * 256) < calldngn->scavenge_turn_points[calltng->model])
     {
         if (creature_scavenge_from_creature_pool(calltng))
         {

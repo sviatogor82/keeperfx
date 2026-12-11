@@ -1042,7 +1042,9 @@ TbBool parse_creaturemodel_attraction_blocks(long crtr_model,char *buf,long len,
           if (get_conf_parameter_single(buf,&pos,len,word_buf,sizeof(word_buf)) > 0)
           {
             k = atoi(word_buf);
-            crconf->scavenge_require = k;
+            crconf->scavenge_require = (k < 0) ? 0 : (k > 60000 ? 60000 : k);
+            if (k < 0 || k > 60000)
+                CONFWRNLOG("ScavengeRequirement outside 0..60000; clamped.");
             n++;
           }
           if (n < 1)

@@ -3066,7 +3066,9 @@ static void set_creature_configuration_process(struct ScriptContext* context)
             crconf->entrance_score = value;
             break;
         case 4: // SCAVENGEREQUIREMENT
-            crconf->scavenge_require = value;
+            crconf->scavenge_require = (value < 0) ? 0 : (value > 60000 ? 60000 : value);
+            if (value < 0 || value > 60000)
+                WARNLOG("ScavengeRequirement outside 0..60000; clamped.");
             break;
         case 5: // TORTURETIME
             crconf->torture_break_time = value;
