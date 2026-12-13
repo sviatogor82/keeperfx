@@ -57,6 +57,8 @@
 #include "gui_topmsg.h"
 #include "gui_parchment.h"
 #include "power_hand.h"
+#include "dungeon_data.h"
+#include "thing_physics.h"
 #include "thing_creature.h"
 #include "thing_shots.h"
 #include "thing_traps.h"
@@ -2033,6 +2035,111 @@ static short get_creature_control_action_inputs(void)
     return false;
 }
 
+/* Local input automation only: each operation uses an existing network packet.
+ * No queue state is serialized or required on remote peers. */
+static enum { MassHand_None, MassHand_Pick, MassHand_Drop } mass_hand_mode;
+static long mass_hand_model, mass_hand_job;
+static GameTurn mass_hand_next;
+static TbBool mass_hand_suppress_right;
+
+void reset_mass_hand_queue(void)
+{
+    mass_hand_mode = MassHand_None;
+    mass_hand_suppress_right = false;
+}
+
+void toggle_mass_hand_pick(long model, long job)
+{
+    if (mass_hand_mode == MassHand_Pick)
+        mass_hand_mode = MassHand_None;
+    else
+    {
+        mass_hand_mode = MassHand_Pick;
+        mass_hand_model = model;
+        mass_hand_job = job;
+        mass_hand_next = get_gameturn();
+    }
+}
+
+static void mass_hand_right_input(struct PlayerInfo *player)
+{
+    if (right_button_clicked && !game_is_busy_doing_gui() &&
+        (player->work_state == PSt_CtrlDungeon || player->work_state == PSt_HoldInHand))
+    {
+        if ((key_modifiers & (KMod_ALT | KMod_CONTROL | KMod_SHIFT)) == KMod_ALT)
+        {
+            mass_hand_mode = (mass_hand_mode == MassHand_Drop) ? MassHand_None : MassHand_Drop;
+            mass_hand_next = get_gameturn();
+            mass_hand_suppress_right = true;
+        }
+        else if (mass_hand_mode == MassHand_Pick)
+            mass_hand_mode = MassHand_None;
+    }
+    if (mass_hand_suppress_right)
+    {
+        if (right_button_released || !lbDisplay.MRightButton)
+            mass_hand_suppress_right = false;
+        right_button_clicked = 0;
+        /* Keep the physical held latch until update_mouse detects release. */
+        right_button_released = 0;
+    }
+}
+
+static void process_mass_hand_queue(struct PlayerInfo *player)
+{
+    if (mass_hand_mode == MassHand_None || (game.operation_flags & GOF_Paused))
+        return;
+    if (player->view_type != PVT_DungeonTop || player->victory_state == VicS_LostLevel)
+        return;
+    struct Packet *pckt = get_packet(my_player_number);
+    if (pckt->action != PckA_None || (pckt->control_flags &
+        (PCtr_LBtnClick | PCtr_LBtnHeld | PCtr_LBtnRelease | PCtr_RBtnClick | PCtr_RBtnHeld | PCtr_RBtnRelease)))
+        return;
+    if ((int32_t)(get_gameturn() - mass_hand_next) < 0)
+        return;
+    struct Dungeon *dungeon = get_players_dungeon(player);
+    if (mass_hand_mode == MassHand_Pick)
+    {
+        if (dungeon->num_things_in_hand >= MAX_THINGS_IN_HAND || power_hand_is_full(player))
+        {
+            mass_hand_mode = MassHand_None;
+            return;
+        }
+        struct Thing *thing = find_players_next_creature_of_breed_and_gui_job(
+            mass_hand_model, mass_hand_job, my_player_number, TPF_PickableCheck);
+        if (thing_is_invalid(thing))
+            mass_hand_mode = MassHand_None;
+        else
+        {
+            set_players_packet_action(player, PckA_UsePwrHandPick, thing->index, 0, 0, 0);
+            mass_hand_next = get_gameturn() + 2;
+        }
+    }
+    else
+    {
+        if (power_hand_is_empty(player))
+        {
+            mass_hand_mode = MassHand_None;
+            return;
+        }
+        if (game_is_busy_doing_gui() || !(pckt->control_flags & PCtr_MapCoordsValid) ||
+            (player->work_state != PSt_CtrlDungeon && player->work_state != PSt_HoldInHand))
+            return;
+        MapSubtlCoord x = pckt->pos_x >> 8, y = pckt->pos_y >> 8;
+        struct Thing *thing = thing_get(dungeon->things_in_hand[0]);
+        if (thing_is_invalid(thing) || !can_drop_thing_here(x, y, my_player_number, thing_is_creature_digger(thing)))
+            return;
+        struct Coord3d pos;
+        pos.x.val = subtile_coord_center(x);
+        pos.y.val = subtile_coord_center(y);
+        pos.z.val = get_thing_height_at(thing, &pos);
+        if (thing_in_wall_at(thing, &pos))
+            return;
+        set_players_packet_action(player, PckA_UsePwrHandDrop, x, y, 0, 0);
+        mass_hand_next = get_gameturn() + 4;
+    }
+}
+
 static void get_packet_control_mouse_clicks(void)
 {
     SYNCDBG(8,"Starting");
@@ -2049,7 +2156,7 @@ static void get_packet_control_mouse_clicks(void)
       set_players_packet_control(player, PCtr_LBtnHeld);
     }
 
-    if ( right_button_held )
+    if ( right_button_held && !mass_hand_suppress_right )
     {
       set_players_packet_control(player, PCtr_RBtnHeld);
     }
@@ -2892,12 +2999,14 @@ static short get_inputs(void)
     switch (player->view_type)
     {
     case PVT_DungeonTop:
+        mass_hand_right_input(player);
         get_dungeon_control_pausable_action_inputs();
         if (!inp_handled)
             inp_handled = get_dungeon_control_action_inputs();
         get_dungeon_control_nonaction_inputs();
         get_player_gui_clicks();
         get_packet_control_mouse_clicks();
+        process_mass_hand_queue(player);
         return inp_handled;
     case PVT_CreatureContrl:
         if (!inp_handled)

@@ -158,6 +158,8 @@ extern long old_mx;
 extern long old_my;
 /******************************************************************************/
 void input(void);
+void reset_mass_hand_queue(void);
+void toggle_mass_hand_pick(long model, long job);
 short get_screen_capture_inputs(void);
 int is_game_key_pressed(long key_id, TbBool clear_pressed, TbBool ignore_mods);
 short game_is_busy_doing_gui_string_input(void);

@@ -1564,7 +1564,10 @@ void pick_up_creature_doing_activity(struct GuiButton *gbtn)
     // Get index from pointer
     long job_idx = (gbtn->content.lptr - &activity_list[0]);
     unsigned char pick_flags = get_creature_pick_flags(1);
-    pick_up_creature_of_model_and_gui_job(crmodel, (job_idx & 0x03), my_player_number, pick_flags);
+    if ((key_modifiers & (KMod_ALT | KMod_CONTROL | KMod_SHIFT)) == KMod_ALT)
+        toggle_mass_hand_pick(crmodel, job_idx & 0x03);
+    else
+        pick_up_creature_of_model_and_gui_job(crmodel, (job_idx & 0x03), my_player_number, pick_flags);
 }
 
 void gui_go_to_next_creature_activity(struct GuiButton *gbtn)
@@ -1692,7 +1695,10 @@ void pick_up_next_creature(struct GuiButton *gbtn)
     }
 
     unsigned short pick_flags = get_creature_pick_flags(1);
-    pick_up_creature_of_model_and_gui_job(kind, CrGUIJob_Any, my_player_number, pick_flags);
+    if ((key_modifiers & (KMod_ALT | KMod_CONTROL | KMod_SHIFT)) == KMod_ALT)
+        toggle_mass_hand_pick(kind, CrGUIJob_Any);
+    else
+        pick_up_creature_of_model_and_gui_job(kind, CrGUIJob_Any, my_player_number, pick_flags);
 }
 
 void gui_go_to_next_creature(struct GuiButton *gbtn)

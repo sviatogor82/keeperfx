@@ -1530,6 +1530,7 @@ TbBool toggle_computer_player(PlayerNumber plyr_idx)
 
 void reinit_level_after_load(void)
 {
+    reset_mass_hand_queue();
     struct PlayerInfo *player;
     int i;
     SYNCDBG(6,"Starting");
@@ -1740,6 +1741,7 @@ void clear_game_for_summary(void)
 
 void clear_game(void)
 {
+    reset_mass_hand_queue();
     SYNCDBG(6,"Starting");
     clear_game_for_summary();
     game.music_track = 0;
