@@ -4275,6 +4275,8 @@ void remove_health_from_thing_and_display_health(struct Thing *thing, HitPoints 
 
 TbBool process_creature_hunger(struct Thing *thing)
 {
+    if (creature_is_being_unconscious(thing))
+        return false;
     struct CreatureControl* cctrl = creature_control_get_from_thing(thing);
     struct CreatureModelConfig* crconf = creature_stats_get_from_thing(thing);
     if ((crconf->hunger_rate == 0) || creature_under_spell_effect(thing, CSAfF_Freeze) || is_neutral_thing(thing))

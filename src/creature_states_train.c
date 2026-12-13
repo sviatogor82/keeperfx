@@ -17,6 +17,7 @@
  */
 /******************************************************************************/
 #include "pre_inc.h"
+#include "room_entrance.h"
 #include "creature_states_train.h"
 #include "globals.h"
 
@@ -61,6 +62,9 @@ TbBool creature_can_be_trained(const struct Thing *thing)
     if ((cctrl->exp_level >= game.conf.rules[thing->owner].rooms.training_room_max_level-1) &! (game.conf.rules[thing->owner].rooms.training_room_max_level == 0))
         return false;
     // If its model can train, check if this one can gain more experience
+    if (cctrl->exp_level >= CREATURE_MAX_LEVEL - 1 && get_creature_evolution_ratio(thing->model) > 0 &&
+        !evolution_target_allowed(get_dungeon(thing->owner), crconf->grow_up))
+        return false;
     return creature_can_gain_experience(thing);
 }
 

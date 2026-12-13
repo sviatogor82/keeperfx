@@ -1852,6 +1852,9 @@ void gui_area_experience_button(struct GuiButton *gbtn)
         struct CreatureControl* cctrl = creature_control_get_from_thing(ctrltng);
         long points_progress = cctrl->exp_points;
         long points_required = (crconf->to_level[cctrl->exp_level] << 8);
+        if (cctrl->exp_level >= CREATURE_MAX_LEVEL - 1 && cctrl->exp_level_up &&
+            get_creature_evolution_ratio(ctrltng->model) > 0)
+            points_progress = points_required;
         gui_area_progress_bar_med2(gbtn, units_per_px, points_progress, points_required);
         char text[16];
         snprintf(text, sizeof(text), "%d", (int)(cctrl->exp_level + 1));

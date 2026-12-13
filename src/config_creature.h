@@ -442,6 +442,8 @@ struct CreatureModelConfig *creature_stats_get(ThingModel crconf_idx);
 struct CreatureModelConfig *creature_stats_get_from_thing(const struct Thing *thing);
 TbBool creature_stats_invalid(const struct CreatureModelConfig *crconf);
 void check_and_auto_fix_stats(void);
+int32_t get_creature_scavenge_progression(ThingModel model);
+void set_creature_scavenge_progression(ThingModel model, int32_t value);
 int32_t get_creature_evolution_ratio(ThingModel model);
 void set_creature_evolution_ratio(ThingModel model, int32_t ratio);
 TbBool get_creature_ignore_attraction_limit(ThingModel model);

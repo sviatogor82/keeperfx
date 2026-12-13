@@ -137,6 +137,7 @@ const struct NamedCommand creatmodel_attraction_commands[] = {
   {"ROOMSLABSREQUIRED",  2},
   {"BASEENTRANCESCORE",  3},
   {"SCAVENGEREQUIREMENT",4},
+  {"SCAVENGECOSTPROGRESSION",8},
   {"TORTURETIME",        5},
   {"ENTRANCELEVEL",      6},
   {"IGNOREATTRACTIONLIMIT", 7},
@@ -1084,6 +1085,19 @@ TbBool parse_creaturemodel_attraction_blocks(long crtr_model,char *buf,long len,
             CONFWRNLOG("Incorrect value of \"%s\" parameter in [%s] block of %s file.",
                 COMMAND_TEXT(cmd_num), block_name, config_textname);
           }
+          break;
+      case 8: // SCAVENGECOSTPROGRESSION
+          if (get_conf_parameter_single(buf,&pos,len,word_buf,sizeof(word_buf)) > 0)
+          {
+              char *end;
+              long long value = strtoll(word_buf, &end, 10);
+              if (end != word_buf && *end == 0 && value >= 0 && value <= INT32_MAX)
+              {
+                  set_creature_scavenge_progression(crtr_model, (int32_t)value);
+                  n++;
+              }
+          }
+          if (n < 1) CONFWRNLOG("ScavengeCostProgression must be a nonnegative integer.");
           break;
       case 7: // IGNOREATTRACTIONLIMIT
           if (get_conf_parameter_single(buf,&pos,len,word_buf,sizeof(word_buf)) > 0)

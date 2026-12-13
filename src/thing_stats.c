@@ -842,8 +842,12 @@ GoldAmount calculate_correct_creature_scavenging_cost(const struct Thing *thing)
 long calculate_correct_creature_scavenge_required(const struct Thing *thing, PlayerNumber callplyr_idx)
 {
     struct Dungeon* dungeon = get_dungeon(callplyr_idx);
-    long scavngpts = (dungeon->creatures_scavenged[thing->model] + 1) * calculate_correct_creature_loyalty(thing);
-    return scavngpts;
+    int64_t base = calculate_correct_creature_loyalty(thing);
+    int64_t count = max(0, dungeon->creatures_scavenged[thing->model]);
+    int64_t factor = 100 + count * get_creature_scavenge_progression(thing->model);
+    if (base <= 0) return 0;
+    if (base > (int64_t)INT32_MAX * 100 / factor) return INT32_MAX;
+    return (long)(base * factor / 100);
 }
 
 /* Computes parameter (luck, armour) of a creature on given level. Applies for situations where the level doesn't really matters. */
