@@ -2087,6 +2087,8 @@ static void mass_hand_right_input(struct PlayerInfo *player)
 
 static void process_mass_hand_queue(struct PlayerInfo *player)
 {
+    static int last_block = -1;
+    if (mass_hand_mode == MassHand_None) { last_block = -1; return; }
     if (mass_hand_mode == MassHand_None || (game.operation_flags & GOF_Paused))
         return;
     if (player->view_type != PVT_DungeonTop || player->victory_state == VicS_LostLevel)
@@ -2094,7 +2096,11 @@ static void process_mass_hand_queue(struct PlayerInfo *player)
     struct Packet *pckt = get_packet(my_player_number);
     if (pckt->action != PckA_None || (pckt->control_flags &
         (PCtr_LBtnClick | PCtr_LBtnHeld | PCtr_LBtnRelease | PCtr_RBtnClick | PCtr_RBtnHeld | PCtr_RBtnRelease)))
+    {
+        if (last_block != 1) JUSTLOG("MassHand blocked: action=%d flags=%lx", (int)pckt->action, (unsigned long)pckt->control_flags);
+        last_block = 1;
         return;
+    }
     if ((int32_t)(get_gameturn() - mass_hand_next) < 0)
         return;
     struct Dungeon *dungeon = get_players_dungeon(player);
@@ -2111,7 +2117,9 @@ static void process_mass_hand_queue(struct PlayerInfo *player)
             mass_hand_mode = MassHand_None;
         else
         {
-            set_players_packet_action(player, PckA_UsePwrHandPick, thing->index, 0, 0, 0);
+            set_players_packet_action(player, PckA_UsePwrHandPick, thing->index, 0, 1, 0);
+            JUSTLOG("MassHand send PICK ms=%ld hand=%d fps=%d", (long)LbTimerClock(), (int)dungeon->num_things_in_hand, (int)turns_per_second);
+            last_block = -1;
             mass_hand_next = get_gameturn() + 2;
         }
     }
@@ -2124,7 +2132,11 @@ static void process_mass_hand_queue(struct PlayerInfo *player)
         }
         if (game_is_busy_doing_gui() || !(pckt->control_flags & PCtr_MapCoordsValid) ||
             (player->work_state != PSt_CtrlDungeon && player->work_state != PSt_HoldInHand))
+        {
+            if (last_block != 2) JUSTLOG("MassHand blocked: GUI=%d flags=%lx state=%d", (int)game_is_busy_doing_gui(), (unsigned long)pckt->control_flags, (int)player->work_state);
+            last_block = 2;
             return;
+        }
         MapSubtlCoord x = pckt->pos_x >> 8, y = pckt->pos_y >> 8;
         struct Thing *thing = thing_get(dungeon->things_in_hand[0]);
         if (thing_is_invalid(thing) || !can_drop_thing_here(x, y, my_player_number, thing_is_creature_digger(thing)))
@@ -2135,7 +2147,9 @@ static void process_mass_hand_queue(struct PlayerInfo *player)
         pos.z.val = get_thing_height_at(thing, &pos);
         if (thing_in_wall_at(thing, &pos))
             return;
-        set_players_packet_action(player, PckA_UsePwrHandDrop, x, y, 0, 0);
+        set_players_packet_action(player, PckA_UsePwrHandDrop, x, y, 1, 0);
+        JUSTLOG("MassHand send DROP ms=%ld hand=%d fps=%d", (long)LbTimerClock(), (int)dungeon->num_things_in_hand, (int)turns_per_second);
+        last_block = -1;
         mass_hand_next = get_gameturn() + 4;
     }
 }

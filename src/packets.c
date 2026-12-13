@@ -860,9 +860,11 @@ TbBool process_players_global_packet_action(PlayerNumber plyr_idx)
   case PckA_UsePwrHandPick:
       thing = thing_get(pckt->actn_par1);
       magic_use_available_power_on_thing(plyr_idx, PwrK_HAND, 0,thing->mappos.x.stl.num, thing->mappos.y.stl.num, thing, PwMod_Default);
+      if (pckt->actn_par3 == 1) JUSTLOG("MassHand executed PICK ms=%ld hand=%d", (long)LbTimerClock(), (int)get_players_dungeon(player)->num_things_in_hand);
       return 0;
   case PckA_UsePwrHandDrop:
       dump_first_held_thing_on_map(plyr_idx, pckt->actn_par1, pckt->actn_par2, 1);
+      if (pckt->actn_par3 == 1) JUSTLOG("MassHand executed DROP ms=%ld hand=%d", (long)LbTimerClock(), (int)get_players_dungeon(player)->num_things_in_hand);
       return 0;
   case PckA_EventBoxTurnOff:
       if (game.event[pckt->actn_par1].kind == 3)
