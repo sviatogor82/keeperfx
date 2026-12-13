@@ -4861,6 +4861,12 @@ TbBool initialise_thing_state_f(struct Thing *thing, CrtrStateId nState, const c
         ERRORLOG("%s: The %s index %d has invalid control",func_name,thing_model_name(thing),(int)thing->index);
         return false;
     }
+    if ((cctrl->creature_control_flags & CCFlg_DiseaseTreatment)
+        && nState != CrSt_AtTemple && nState != CrSt_PrayingInTemple)
+    {
+        cctrl->creature_control_flags &= ~(CCFlg_DiseaseTreatment | CCFlg_DiseaseTreated);
+        cctrl->temple_pray_check_turn = get_gameturn();
+    }
     cctrl->target_room_id = 0;
     cctrl->stopped_for_hand_turns = 0;
     if ((cctrl->creature_control_flags & CCFlg_IsInRoomList) != 0)

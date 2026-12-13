@@ -2503,6 +2503,84 @@ void creature_look_for_hidden_doors(struct Thing *creatng)
     }
 }
 
+// Automatic temple treatment uses spare control flag bits and the existing
+// temple prayer check timer, preserving the serialized CreatureControl layout.
+static TbBool disease_treatment_blocked(const struct Thing *thing)
+{
+    const struct CreatureControl *cctrl = creature_control_get_from_thing(thing);
+    CrtrStateId state = get_creature_state_besides_interruptions(thing);
+    return is_hero_thing(thing) || is_neutral_thing(thing)
+        || (thing->alloc_flags & TAlF_IsControlled) || thing_is_picked_up(thing)
+        || creature_is_being_dropped(thing) || creature_is_being_unconscious(thing)
+        || creature_is_dying(thing) || creature_is_kept_in_custody(thing)
+        || creature_is_being_sacrificed(thing) || creature_is_being_summoned(thing)
+        || creature_is_leaving_and_cannot_be_stopped(thing)
+        || cctrl->combat_flags || creature_is_fleeing_combat(thing)
+        || creature_affected_by_call_to_arms(thing) || creature_is_called_to_arms(thing)
+        || state == CrSt_CreatureInCombat || state == CrSt_CreatureDoorCombat
+        || state == CrSt_CreatureObjectCombat || state == CrSt_CreatureObjectSnipe;
+}
+
+static void clear_disease_treatment(struct CreatureControl *cctrl)
+{
+    cctrl->creature_control_flags &= ~(CCFlg_DiseaseTreatment | CCFlg_DiseaseTreated);
+    cctrl->temple_pray_check_turn = get_gameturn();
+}
+
+static void process_automatic_disease_treatment(struct Thing *thing)
+{
+    struct CreatureControl *cctrl = creature_control_get_from_thing(thing);
+    TbBool diseased = creature_under_spell_effect(thing, CSAfF_Disease);
+    TbBool praying = creature_is_doing_temple_pray_activity(thing);
+    if (cctrl->creature_control_flags & CCFlg_DiseaseTreatment)
+    {
+        if (disease_treatment_blocked(thing) || !praying)
+        {
+            clear_disease_treatment(cctrl);
+            if (praying && !cctrl->combat_flags && !creature_is_kept_in_custody(thing)
+                && !creature_is_being_unconscious(thing))
+                set_start_state(thing);
+            return;
+        }
+        if (diseased)
+        {
+            cctrl->creature_control_flags &= ~CCFlg_DiseaseTreated;
+            return;
+        }
+        if (!(cctrl->creature_control_flags & CCFlg_DiseaseTreated)
+            || get_gameturn() - cctrl->temple_pray_check_turn >= 600)
+        {
+            clear_disease_treatment(cctrl);
+            set_start_state(thing);
+        }
+        return;
+    }
+    if (!diseased || disease_treatment_blocked(thing))
+        return;
+    if (praying)
+    {
+        cctrl->creature_control_flags |= CCFlg_DiseaseTreatment;
+        return;
+    }
+    // Stagger retries when rooms are full or unreachable.
+    if ((get_gameturn() + thing->index) % 16 != 0)
+        return;
+    CrtrStateId state = get_creature_state_besides_interruptions(thing);
+    if (!can_change_from_state_to(thing, thing->active_state, CrSt_AtTemple)
+        && get_thing_state_info_num(state)->state_type != CrStTyp_DeepWork)
+        return;
+    if (!creature_can_do_job_for_player(thing, thing->owner, Job_TEMPLE_PRAY, JobChk_None))
+        return;
+    struct Room *room = find_nearest_room_of_role_for_thing_with_spare_capacity(
+        thing, thing->owner, get_room_role_for_job(Job_TEMPLE_PRAY), NavRtF_Default, 1);
+    if (room_is_invalid(room))
+        return;
+    // Leave the previous work room through its normal cleanup before routing.
+    set_start_state(thing);
+    if (send_creature_to_job_for_player(thing, thing->owner, Job_TEMPLE_PRAY))
+        cctrl->creature_control_flags |= CCFlg_DiseaseTreatment;
+}
+
 TngUpdateRet process_creature_state(struct Thing *thing)
 {
     SYNCDBG(19,"Starting for %s index %d owned by player %d",thing_model_name(thing),(int)thing->index,(int)thing->owner);
@@ -2510,7 +2588,11 @@ TngUpdateRet process_creature_state(struct Thing *thing)
     struct CreatureControl* cctrl = creature_control_get_from_thing(thing);
     unsigned long model_flags = get_creature_model_flags(thing);
 
-    process_person_moods_and_needs(thing);
+    if ((cctrl->creature_control_flags & CCFlg_DiseaseTreatment)
+        && creature_is_doing_temple_pray_activity(thing) && !disease_treatment_blocked(thing))
+        process_creature_hunger(thing);
+    else
+        process_person_moods_and_needs(thing);
     if (creature_available_for_combat_this_turn(thing))
     {
         TbBool fighting = creature_look_for_combat(thing);
@@ -2562,6 +2644,8 @@ TngUpdateRet process_creature_state(struct Thing *thing)
         ERRORLOG("The %s index %d has illegal state[1], S=%d, TCS=%d, reset", thing_model_name(thing), (int)thing->index, (int)thing->active_state, (int)thing->continue_state);
         set_start_state(thing);
     }
+
+    process_automatic_disease_treatment(thing);
 
     // Creatures that are not special diggers will pick up any nearby gold or food
     if (((thing->movement_flags & TMvF_Flying) == 0) && ((model_flags & (CMF_IsSpecDigger|CMF_IsDiggingCreature)) == 0))

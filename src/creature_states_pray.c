@@ -140,6 +140,12 @@ long process_temple_cure(struct Thing *creatng)
     if (creature_under_spell_effect(creatng, CSAfF_Disease))
     {
         clean_spell_effect(creatng, CSAfF_Disease);
+        struct CreatureControl *treatment = creature_control_get_from_thing(creatng);
+        if (treatment->creature_control_flags & CCFlg_DiseaseTreatment)
+        {
+            treatment->creature_control_flags |= CCFlg_DiseaseTreated;
+            treatment->temple_pray_check_turn = get_gameturn();
+        }
     }
     if (creature_under_spell_effect(creatng, CSAfF_Chicken))
     {
