@@ -2120,7 +2120,7 @@ static void process_mass_hand_queue(struct PlayerInfo *player)
             set_players_packet_action(player, PckA_UsePwrHandPick, thing->index, 0, 1, 0);
             JUSTLOG("MassHand send PICK ms=%ld hand=%d fps=%d", (long)LbTimerClock(), (int)dungeon->num_things_in_hand, (int)turns_per_second);
             last_block = -1;
-            mass_hand_next = get_gameturn() + 2;
+            mass_hand_next = get_gameturn() + 1;
         }
     }
     else
@@ -2150,7 +2150,7 @@ static void process_mass_hand_queue(struct PlayerInfo *player)
         set_players_packet_action(player, PckA_UsePwrHandDrop, x, y, 1, 0);
         JUSTLOG("MassHand send DROP ms=%ld hand=%d fps=%d", (long)LbTimerClock(), (int)dungeon->num_things_in_hand, (int)turns_per_second);
         last_block = -1;
-        mass_hand_next = get_gameturn() + 4;
+        mass_hand_next = get_gameturn() + 1;
     }
 }
 
