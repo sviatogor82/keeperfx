@@ -76,6 +76,7 @@
 #include "power_hand.h"
 #include "power_process.h"
 #include "room_data.h"
+#include "room_entrance.h"
 #include "room_graveyard.h"
 #include "room_jobs.h"
 #include "room_library.h"
@@ -6308,6 +6309,18 @@ long update_creature_levels(struct Thing *thing)
     {
         return 0;
     }
+    // Keep an earned evolution pending while the map or ratio blocks it.
+    if (cctrl->exp_level + 1 >= CREATURE_MAX_LEVEL)
+    {
+        const struct CreatureModelConfig *cfg = creature_stats_get_from_thing(thing);
+        if (get_creature_evolution_ratio(thing->model) > 0 && cfg->grow_up > 0)
+        {
+            const struct Dungeon *dungeon = get_dungeon(thing->owner);
+            if (dungeon_invalid(dungeon) || dungeon->creature_max_level[thing->model] <= cctrl->exp_level ||
+                !evolution_target_allowed(dungeon, cfg->grow_up))
+                return 0;
+        }
+    }
     cctrl->exp_level_up = false;
     lua_on_level_up(thing);
 
@@ -7687,6 +7700,13 @@ ThingModel get_random_appropriate_creature_kind(ThingModel original_model)
 
 TbBool grow_up_creature(struct Thing *thing, ThingModel grow_up_model, CrtrExpLevel grow_up_level)
 {
+    if (get_creature_evolution_ratio(thing->model) > 0)
+    {
+        const struct Dungeon *dungeon = get_dungeon(thing->owner);
+        if (dungeon_invalid(dungeon) || !evolution_target_allowed(dungeon, grow_up_model) ||
+            !dungeon->creature_allowed[grow_up_model])
+            return false;
+    }
     if (grow_up_model == CREATURE_NOT_A_DIGGER)
     {
         grow_up_model = get_random_appropriate_creature_kind(thing->model);

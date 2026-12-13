@@ -329,6 +329,8 @@ TbBool creature_can_gain_experience(const struct Thing *thing)
 {
     struct Dungeon* dungeon = get_dungeon(thing->owner);
     struct CreatureControl* cctrl = creature_control_get_from_thing(thing);
+    if (get_creature_evolution_ratio(thing->model) > 0 && cctrl->exp_level >= CREATURE_MAX_LEVEL - 1 && cctrl->exp_level_up)
+        return false;
     // Creatures which reached players max level can't be trained
     if (cctrl->exp_level >= dungeon->creature_max_level[thing->model])
         return false;

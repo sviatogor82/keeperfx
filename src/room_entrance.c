@@ -29,6 +29,7 @@
 #include "dungeon_stats.h"
 #include "player_utils.h"
 #include "thing_data.h"
+#include "thing_list.h"
 #include "thing_navigate.h"
 #include "creature_states.h"
 #include "config_creature.h"
@@ -230,6 +231,39 @@ long count_player_available_creatures_of_model(PlayerNumber plyr_idx, ThingModel
     return exempt + min(count, max(0, dungeon->max_creatures_attracted - count_creatures_for_attraction_limit(dungeon)));
 }
 
+// Only natural acquisition calls this gate. Ownership transfers and scripted spawns do not.
+TbBool evolution_target_allowed(const struct Dungeon *dungeon, ThingModel target)
+{
+    if (dungeon_invalid(dungeon) || target <= 0 || target >= game.conf.crtr_conf.model_count)
+        return false;
+    for (ThingModel source = 1; source < game.conf.crtr_conf.model_count; ++source)
+    {
+        const struct CreatureModelConfig *cfg = creature_stats_get(source);
+        if (get_creature_evolution_ratio(source) <= 0 || cfg->grow_up != target)
+            continue;
+        if (!dungeon->creature_allowed[target])
+            return false;
+        // Class list includes prisoners, neutral and hero creatures and ownership transitions.
+        const struct StructureList *list = get_list_for_thing_class(TCls_Creature);
+        unsigned long visited = 0;
+        int64_t own_source = 0, global_target = 0;
+        for (ThingIndex idx = list->index; idx != 0; )
+        {
+            const struct Thing *creature = thing_get(idx);
+            if (thing_is_invalid(creature) || ++visited > THINGS_COUNT)
+                return false;
+            if (creature->model == target)
+                ++global_target;
+            if (creature->model == source && creature->owner == dungeon->owner)
+                ++own_source;
+            idx = creature->next_of_class;
+        }
+        if (own_source < (int64_t)get_creature_evolution_ratio(source) * (global_target + 1))
+            return false;
+    }
+    return true;
+}
+
 TbBool creature_will_generate_for_dungeon(const struct Dungeon * dungeon, ThingModel crmodel)
 {
     SYNCDBG(11, "Starting for creature model %s", creature_code_name(crmodel));
@@ -247,6 +281,8 @@ TbBool creature_will_generate_for_dungeon(const struct Dungeon * dungeon, ThingM
         SYNCDBG(11, "The %s is not allowed for player %d", creature_code_name(crmodel),(int)dungeon->owner);
         return false;
     }
+
+    if (!evolution_target_allowed(dungeon, crmodel)) return false;
 
     // Enabled creatures don't need additional conditions to be met
     if (dungeon->creature_force_enabled[crmodel] > dungeon->creature_models_joined[crmodel]) {
@@ -356,6 +392,7 @@ TbBool generate_creature_at_random_entrance(struct Dungeon * dungeon, ThingModel
         ERRORLOG("Could not get a random entrance for player %d",(int)dungeon->owner);
         return false;
     }
+    if (!creature_will_generate_for_dungeon(dungeon, crmodel)) return false;
     struct Thing* creatng = create_creature_at_entrance_internal(room, crmodel, true);
     if (thing_is_invalid(creatng)) {
         return false;

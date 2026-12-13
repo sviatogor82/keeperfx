@@ -41,6 +41,7 @@ void process_entrance_generation(void);
 struct Thing *create_creature_at_entrance(struct Room * room, ThingModel crtr_kind);
 
 TbBool remove_creature_from_generate_pool(ThingModel crtr_kind);
+TbBool evolution_target_allowed(const struct Dungeon *dungeon, ThingModel target);
 TbBool creature_will_generate_for_dungeon(const struct Dungeon * dungeon, ThingModel crtr_kind);
 long count_player_available_creatures_of_model(PlayerNumber plyr_idx, ThingModel crtr_kind);
 /******************************************************************************/

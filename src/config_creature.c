@@ -397,6 +397,15 @@ void check_and_auto_fix_stats(void)
 
 
 /* Config-only values, deliberately outside the serialized Game structure. */
+static int32_t evolution_ratios[CREATURE_TYPES_MAX];
+int32_t get_creature_evolution_ratio(ThingModel model)
+{
+    return model > 0 && model < CREATURE_TYPES_MAX ? evolution_ratios[model] : 0;
+}
+void set_creature_evolution_ratio(ThingModel model, int32_t ratio)
+{
+    if (model > 0 && model < CREATURE_TYPES_MAX) evolution_ratios[model] = ratio;
+}
 static TbBool ignore_attraction_limit[CREATURE_TYPES_MAX];
 TbBool get_creature_ignore_attraction_limit(ThingModel model)
 {
@@ -423,6 +432,7 @@ void set_creature_entrance_level(ThingModel crmodel, unsigned char level)
 
 void init_creature_model_stats(ThingModel crmodel)
 {
+    set_creature_evolution_ratio(crmodel, 0);
     set_creature_entrance_level(crmodel, 0);
     set_creature_ignore_attraction_limit(crmodel, false);
     int n;

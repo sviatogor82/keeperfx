@@ -213,6 +213,7 @@ const struct NamedCommand creatmodel_experience_commands[] = {
   {"SLEEPEXPERIENCE",      5},
   {"EXPERIENCEFORHITTING", 6},
   {"REBIRTH",              7},
+  {"EVOLUTIONRATIO",       8},
   {NULL,                   0},
   };
 
@@ -1977,6 +1978,19 @@ TbBool parse_creaturemodel_experience_blocks(long crtr_model,char *buf,long len,
               CONFWRNLOG("Incorrect value of \"%s\" parameter in [%s] block of %s file.",
                   COMMAND_TEXT(cmd_num), block_name, config_textname);
             }
+            break;
+        case 8: // EVOLUTIONRATIO
+            if (get_conf_parameter_single(buf,&pos,len,word_buf,sizeof(word_buf)) > 0)
+            {
+                char *end = NULL;
+                long ratio = strtol(word_buf, &end, 10);
+                if (end != word_buf && *end == '\0' && ratio >= 0 && ratio <= 65535)
+                {
+                    set_creature_evolution_ratio(crtr_model, ratio);
+                    n++;
+                }
+            }
+            if (n == 0) CONFWRNLOG("EvolutionRatio must be an integer from 0 to 65535.");
             break;
         case ccr_comment:
             break;
