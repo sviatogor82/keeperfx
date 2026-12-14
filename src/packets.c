@@ -1349,7 +1349,7 @@ void process_players_creature_control_packet_control(long idx)
                             if (creature_under_spell_effect(cctng, CSAfF_Freeze))
                             {
                                 inst_inf = creature_instance_info_get(i);
-                                allowed = inst_inf->fp_allow_self_cast_while_frozen & (cctng->index == target_idx);
+                                allowed = instance_allows_frozen_self_cast(inst_inf) & (cctng->index == target_idx);
                             }
                             if (allowed)
                             {
@@ -1383,7 +1383,7 @@ void process_players_creature_control_packet_control(long idx)
                             if (creature_under_spell_effect(cctng, CSAfF_Freeze))
                             {
                                 target_idx = get_human_controlled_creature_target(cctng, i, pckt);
-                                allowed = inst_inf->fp_allow_self_cast_while_frozen & (cctng->index == target_idx);
+                                allowed = instance_allows_frozen_self_cast(inst_inf) & (cctng->index == target_idx);
                             }
                             else
                             {
@@ -1454,11 +1454,11 @@ void process_players_creature_control_packet_action(long plyr_idx)
             ThingIndex target_idx = get_human_controlled_creature_target(thing, i, pckt);
             if (frozen && chicken)
             {
-                allowed = (inst_inf->fp_allow_self_cast_while_frozen & inst_inf->fp_allow_self_cast_when_chicken) && (thing->index == target_idx);
+                allowed = (instance_allows_frozen_self_cast(inst_inf) & inst_inf->fp_allow_self_cast_when_chicken) && (thing->index == target_idx);
             }
             else if (frozen)
             {
-                allowed = inst_inf->fp_allow_self_cast_while_frozen & (thing->index == target_idx);
+                allowed = instance_allows_frozen_self_cast(inst_inf) & (thing->index == target_idx);
             }
             else if (chicken)
             {

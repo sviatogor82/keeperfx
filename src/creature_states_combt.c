@@ -1862,8 +1862,9 @@ TbBool creature_would_benefit_from_healing(const struct Thing* thing)
 CrInstance get_self_spell_casting(const struct Thing *thing)
 {
     TbBool ok = false;
-    for (int i = 0; i < game.conf.crtr_conf.instances_count; i++)
+    for (int ordinal = 0; ordinal < game.conf.crtr_conf.instances_count; ordinal++)
     {
+        CrInstance i = combat_priority_instance_at(ordinal);
         struct InstanceInfo* inst_inf = creature_instance_info_get(i);
         if (inst_inf->validate_source_func != 0)
         {
@@ -2000,6 +2001,7 @@ CrInstance get_postal_instance_to_use(const struct Thing *thing, unsigned long d
 
 void reset_postal_instance_cache()
 {
+    reset_combat_priority_cache();
     // Reset the cache variables
     postal_inst_num = 0;
     initial = false;
@@ -2019,8 +2021,9 @@ CrInstance get_best_combat_weapon_instance_to_use(const struct Thing *thing, lon
 {
     CrInstance inst_id = CrInst_NULL;
     struct InstanceInfo* inst_inf;
-    for (short i = 0; i < game.conf.crtr_conf.instances_count; i++)
+    for (int ordinal = 0; ordinal < game.conf.crtr_conf.instances_count; ordinal++)
     {
+        CrInstance i = combat_priority_instance_at(ordinal);
         inst_inf = creature_instance_info_get(i);
         if (inst_inf->range_min < 0) //instance is not a combat weapon
             continue;
@@ -2038,7 +2041,7 @@ CrInstance get_best_combat_weapon_instance_to_use(const struct Thing *thing, lon
                         return i;
                     }
                 }
-                if (inst_id == CrInst_NULL) {
+                if (inst_id == CrInst_NULL || i < -inst_id) {
                     inst_id = -i;
                 }
             }
@@ -2051,8 +2054,9 @@ CrInstance get_best_combat_weapon_instance_to_use_versus_trap(const struct Thing
 {
     CrInstance inst_id = CrInst_NULL;
     struct InstanceInfo* inst_inf;
-    for (short i = 0; i < game.conf.crtr_conf.instances_count; i++)
+    for (int ordinal = 0; ordinal < game.conf.crtr_conf.instances_count; ordinal++)
     {
+        CrInstance i = combat_priority_instance_at(ordinal);
         inst_inf = creature_instance_info_get(i);
         if (inst_inf->range_min < 0) //instance is not a combat weapon
             continue;
@@ -2071,7 +2075,7 @@ CrInstance get_best_combat_weapon_instance_to_use_versus_trap(const struct Thing
                         return i;
                     }
                 }
-                if (inst_id == CrInst_NULL) {
+                if (inst_id == CrInst_NULL || i < -inst_id) {
                     inst_id = -i;
                 }
             }
@@ -2907,6 +2911,17 @@ void creature_in_melee_combat(struct Thing *creatng)
         set_start_state(creatng);
         return;
     }
+    // Prefer self buffs to offensive instances, as in ranged creature combat.
+    // Never interrupt an instance already in progress.
+    if (cctrl->instance_id == CrInst_NULL)
+    {
+        CrInstance buff_inst = get_self_spell_casting(creatng);
+        if (buff_inst > CrInst_NULL)
+        {
+            set_creature_instance(creatng, buff_inst, creatng->index, 0);
+            return;
+        }
+    }
     long dist = get_combat_distance(creatng, enmtng);
     CrInstance weapon = get_best_melee_offensive_weapon(creatng, dist);
     if (weapon == CrInst_NULL)
@@ -2915,7 +2930,7 @@ void creature_in_melee_combat(struct Thing *creatng)
         set_start_state(creatng);
         return;
     }
-    // In melee_combat_move(), self buff would be cast if suitable.
+    // Keep the original movement and approach logic when no self buff was selected.
     if (!melee_combat_move(creatng, enmtng, dist, CrSt_CreatureInCombat))
     {
         SYNCDBG(9,"The %s index %d is moving and cannot attack in this turn",thing_model_name(creatng),(int)creatng->index);

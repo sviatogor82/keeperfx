@@ -127,7 +127,9 @@ struct InstanceInfo {
     // Refer to creature_instances_search_targets_func_list
     uint8_t search_func;
     int32_t search_func_params[2];
-    TbBool fp_allow_self_cast_while_frozen;
+    // Bit 0: original frozen self-cast flag; bits 1..7: CombatPriority (0..100).
+    // Keep the serialized InstanceInfo size unchanged.
+    uint8_t frozen_cast_and_combat_priority;
     TbBool fp_allow_self_cast_when_chicken;
 };
 
@@ -142,6 +144,18 @@ extern Creature_Validate_Func creature_instances_validate_func_list[];
 extern const struct NamedCommand creature_instances_search_targets_func_type[];
 extern Creature_Target_Search_Func creature_instances_search_targets_func_list[];
 /******************************************************************************/
+static inline TbBool instance_allows_frozen_self_cast(const struct InstanceInfo *info)
+{
+    return (info->frozen_cast_and_combat_priority & 1u) != 0;
+}
+static inline unsigned int instance_combat_priority(const struct InstanceInfo *info)
+{
+    unsigned int priority = info->frozen_cast_and_combat_priority >> 1;
+    return priority <= 100 ? priority : 100;
+}
+void reset_combat_priority_cache(void);
+CrInstance combat_priority_instance_at(int ordinal);
+
 /** Returns creature instance info structure for given instance index. */
 #define creature_instance_info_get(inst_idx) creature_instance_info_get_f(inst_idx,__func__)
 struct InstanceInfo *creature_instance_info_get_f(CrInstance inst_idx,const char *func_name);

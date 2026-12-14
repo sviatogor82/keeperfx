@@ -108,6 +108,7 @@ const struct NamedCommand creaturetype_instance_commands[] = {
   {"NoAnimationLoop",      22},
   {"FPAllowSelfCastWhileFrozen",   23},
   {"FPAllowSelfCastWhenChicken",   24},
+  {"CombatPriority",       25},
   {NULL,              0},
   };
 
@@ -1030,6 +1031,7 @@ TbBool parse_creaturetype_instance_blocks(char *buf, long len, const char *confi
     struct CreatureInstanceConfig * inst_cfg;
     struct InstanceInfo* inst_inf;
     int k = 0;
+    reset_combat_priority_cache();
     // Initialize the array
     for (int i = 0; i < INSTANCE_TYPES_MAX; i++) {
         inst_cfg = &game.conf.crtr_conf.instances[i];
@@ -1063,7 +1065,7 @@ TbBool parse_creaturetype_instance_blocks(char *buf, long len, const char *confi
             inst_inf->validate_target_func_params[0] = 0;
             inst_inf->validate_target_func_params[1] = 0;
             inst_inf->postal_priority = 0;
-            inst_inf->fp_allow_self_cast_while_frozen = 0;
+            inst_inf->frozen_cast_and_combat_priority = 0;
             inst_inf->fp_allow_self_cast_when_chicken = 0;
         }
     }
@@ -1466,7 +1468,8 @@ TbBool parse_creaturetype_instance_blocks(char *buf, long len, const char *confi
             if (get_conf_parameter_single(buf,&pos,len,word_buf,sizeof(word_buf)) > 0)
             {
               k = atoi(word_buf);
-              inst_inf->fp_allow_self_cast_while_frozen = (TbBool)k;
+              inst_inf->frozen_cast_and_combat_priority =
+                  (inst_inf->frozen_cast_and_combat_priority & 0xFEu) | (k != 0);
               n++;
             }
             if (n < 1)
@@ -1486,6 +1489,32 @@ TbBool parse_creaturetype_instance_blocks(char *buf, long len, const char *confi
             {
                 CONFWRNLOG("Couldn't read \"%s\" parameter in [%.*s] block of %s file.",
                     COMMAND_TEXT(cmd_num), blocknamelen, blockname, config_textname);
+            }
+            break;
+        case 25: // CombatPriority
+            if (get_conf_parameter_single(buf, &pos, len, word_buf, sizeof(word_buf)) > 0)
+            {
+                char *endptr;
+                long priority = strtol(word_buf, &endptr, 10);
+                if (endptr == word_buf || *endptr != '\0')
+                {
+                    CONFWRNLOG("Invalid CombatPriority '%s' in [%.*s] of %s.",
+                        word_buf, blocknamelen, blockname, config_textname);
+                    break;
+                }
+                if (priority < 0 || priority > 100)
+                {
+                    CONFWRNLOG("CombatPriority '%s' outside 0..100 in [%.*s] of %s; clamping.",
+                        word_buf, blocknamelen, blockname, config_textname);
+                    priority = priority < 0 ? 0 : 100;
+                }
+                inst_inf->frozen_cast_and_combat_priority =
+                    (inst_inf->frozen_cast_and_combat_priority & 1u) | (uint8_t)(priority << 1);
+            }
+            else
+            {
+                CONFWRNLOG("Missing CombatPriority in [%.*s] of %s.",
+                    blocknamelen, blockname, config_textname);
             }
             break;
         case ccr_comment:
@@ -1970,6 +1999,7 @@ static TbBool load_creaturetypes_config_file(const char *fname, unsigned short f
                 game.conf.magic_conf.instance_info[i].fp_reset_time = 0;
                 game.conf.magic_conf.instance_info[i].graphics_idx = 0;
                 game.conf.magic_conf.instance_info[i].postal_priority = 0;
+                game.conf.magic_conf.instance_info[i].frozen_cast_and_combat_priority = 0;
                 game.conf.magic_conf.instance_info[i].instance_property_flags = 0;
                 game.conf.magic_conf.instance_info[i].force_visibility = 0;
                 game.conf.magic_conf.instance_info[i].primary_target = 0;

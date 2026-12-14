@@ -570,14 +570,51 @@ TbBool process_creature_self_spell_casting(struct Thing* creatng)
  * @param creatng The creature being checked.
  * @return CrInstance The instance index being set.
  */
+// Stable counting sort: higher priority first, then original ascending Instance ID.
+// Cache is derived from serialized config and invalidated on config parse and level load.
+static CrInstance combat_priority_order[INSTANCE_TYPES_MAX];
+static int combat_priority_cached_count = -1;
+
+void reset_combat_priority_cache(void)
+{
+    combat_priority_cached_count = -1;
+}
+
+CrInstance combat_priority_instance_at(int ordinal)
+{
+    int count = game.conf.crtr_conf.instances_count;
+    if (combat_priority_cached_count != count)
+    {
+        int offsets[101] = {0};
+        for (int i = 0; i < count; i++)
+            offsets[instance_combat_priority(creature_instance_info_get(i))]++;
+        int position = 0;
+        for (int priority = 100; priority >= 0; priority--)
+        {
+            int bucket_count = offsets[priority];
+            offsets[priority] = position;
+            position += bucket_count;
+        }
+        for (int i = 0; i < count; i++)
+        {
+            unsigned int priority = instance_combat_priority(creature_instance_info_get(i));
+            combat_priority_order[offsets[priority]++] = i;
+        }
+        combat_priority_cached_count = count;
+    }
+    return combat_priority_order[ordinal];
+}
+
 CrInstance process_creature_ranged_buff_spell_casting(struct Thing* creatng)
 {
     TRACE_THING(creatng);
     SYNCDBG(8,"Processing %s(%d), act.st: %s, con.st: %s", thing_model_name(creatng), creatng->index,
         creature_state_code_name(creatng->active_state), creature_state_code_name(creatng->continue_state));
-    CrInstance i = CrInst_NULL + 1;
-    for(; i < game.conf.crtr_conf.instances_count; i++ )
+    for (int ordinal = 0; ordinal < game.conf.crtr_conf.instances_count; ordinal++)
     {
+        CrInstance i = combat_priority_instance_at(ordinal);
+        if (i == CrInst_NULL)
+            continue;
         const struct InstanceInfo* inst_inf = creature_instance_info_get(i);
         if(creature_instance_info_invalid(inst_inf) || (inst_inf->instance_property_flags & InstPF_RangedBuff) == 0)
         {
@@ -616,13 +653,13 @@ CrInstance process_creature_ranged_buff_spell_casting(struct Thing* creatng)
             // Apply the spell instance to the first one since we have no group buff yet.
             set_creature_instance(creatng, i, target->index, NULL);
             free(targets);
-            break; // No need to check the next spell instance.
+            return i; // No need to check the next spell instance.
 
         }
         free(targets);
     }
 
-    return (i < game.conf.crtr_conf.instances_count) ? i : CrInst_NULL;
+    return CrInst_NULL;
 }
 
 long instf_dig(struct Thing *creatng, int32_t *param)

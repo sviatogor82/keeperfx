@@ -1937,7 +1937,7 @@ void gui_area_instance_button(struct GuiButton *gbtn)
     }
     else if (creature_under_spell_effect(ctrltng, CSAfF_Freeze))
     {
-        disabled = inst_inf->fp_allow_self_cast_while_frozen == false;
+        disabled = instance_allows_frozen_self_cast(inst_inf) == false;
     }
     else if (creature_under_spell_effect(ctrltng, CSAfF_Chicken))
     {
