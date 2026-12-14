@@ -651,6 +651,13 @@ CrInstance process_creature_ranged_buff_spell_casting(struct Thing* creatng)
             internal_set_thing_state(creatng, CrSt_CreatureCastingPreparation);
 
             // Apply the spell instance to the first one since we have no group buff yet.
+            JUSTLOG("CP SELECT RANGED_BUFF creature=%s index=%d target=%d instance=%d priority=%u", thing_model_name(creatng), (int)creatng->index, (int)target->index, (int)i, instance_combat_priority(inst_inf));
+            for (int j = 1; j < game.conf.crtr_conf.instances_count; j++)
+            {
+                const struct InstanceInfo *candidate = creature_instance_info_get(j);
+                if (j != i && (candidate->instance_property_flags & InstPF_RangedBuff) && creature_instance_is_available(creatng, j) && creature_instance_has_reset(creatng, j))
+                    JUSTLOG("CP READY RANGED_BUFF index=%d instance=%d priority=%u (validators not evaluated)", (int)creatng->index, j, instance_combat_priority(candidate));
+            }
             set_creature_instance(creatng, i, target->index, NULL);
             free(targets);
             return i; // No need to check the next spell instance.

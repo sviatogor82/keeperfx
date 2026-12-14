@@ -1900,6 +1900,13 @@ CrInstance get_self_spell_casting(const struct Thing *thing)
             }
         }
 
+        JUSTLOG("CP SELECT SELF_BUFF creature=%s index=%d instance=%d priority=%u", thing_model_name(thing), (int)thing->index, (int)i, instance_combat_priority(inst_inf));
+        for (int j = 1; j < game.conf.crtr_conf.instances_count; j++)
+        {
+            const struct InstanceInfo *candidate = creature_instance_info_get(j);
+            if (j != i && (candidate->instance_property_flags & InstPF_SelfBuff) && creature_instance_is_available(thing, j) && creature_instance_has_reset(thing, j))
+                JUSTLOG("CP READY SELF_BUFF index=%d instance=%d priority=%u (validators not evaluated)", (int)thing->index, j, instance_combat_priority(candidate));
+        }
         return i;
     }
 
@@ -2038,6 +2045,19 @@ CrInstance get_best_combat_weapon_instance_to_use(const struct Thing *thing, lon
                 if (creature_instance_has_reset(thing, i))
                 {
                     if ((inst_inf->range_min <= dist) && (inst_inf->range_max >= dist)) {
+                        if (creature_control_get_from_thing(thing)->instance_id == CrInst_NULL)
+                        {
+                            JUSTLOG("CP SELECT ATTACK creature=%s index=%d mask=%d dist=%ld instance=%d priority=%u", thing_model_name(thing), (int)thing->index, atktype, dist, (int)i, instance_combat_priority(inst_inf));
+                            for (int j = 1; j < game.conf.crtr_conf.instances_count; j++)
+                            {
+                                const struct InstanceInfo *candidate = creature_instance_info_get(j);
+                                unsigned long flags = candidate->instance_property_flags;
+                                if (j != i && candidate->range_min >= 0 && creature_instance_is_available(thing, j) && creature_instance_has_reset(thing, j) &&
+                                    (((flags & (InstPF_RangedAttack | InstPF_RangedDebuff | InstPF_MeleeAttack)) && (atktype & InstPF_RangedAttack)) || ((flags & (InstPF_MeleeAttack | InstPF_RangedDebuff)) && (atktype & InstPF_MeleeAttack))) &&
+                                    (!(flags & InstPF_Dangerous) || !(atktype & InstPF_Dangerous)) && ((flags & InstPF_Destructive) >= (atktype & InstPF_Destructive)) && candidate->range_min <= dist && candidate->range_max >= dist)
+                                    JUSTLOG("CP ELIGIBLE ATTACK index=%d mask=%d instance=%d priority=%u", (int)thing->index, atktype, j, instance_combat_priority(candidate));
+                            }
+                        }
                         return i;
                     }
                 }

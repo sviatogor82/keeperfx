@@ -4280,6 +4280,8 @@ void set_creature_instance(struct Thing *thing, CrInstance inst_idx, long targtn
             return;
         }
     }
+    if (inst_inf->instance_property_flags & (InstPF_MeleeAttack | InstPF_RangedAttack | InstPF_RangedDebuff | InstPF_SelfBuff | InstPF_RangedBuff))
+        JUSTLOG("CP START creature=%s index=%d target=%ld instance=%d priority=%u state=%d", thing_model_name(thing), (int)thing->index, targtng_idx, (int)inst_idx, instance_combat_priority(inst_inf), (int)thing->active_state);
     cctrl->instance_id = inst_idx;
     cctrl->targtng_idx = targtng_idx;
     cctrl->inst_turn = 0;
