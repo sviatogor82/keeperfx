@@ -100,6 +100,7 @@ const struct NamedCommand spell_effect_flags[] = {
     {"TIMEBOMB",      CSAfF_Timebomb},
     {"WIND",          CSAfF_Wind},
     {"SPELL_BLOCKS",  CSAfF_SpellBlocks},
+    {"NO_REBIRTH",    CSAfF_NoRebirth},
     {NULL,            0},
 };
 

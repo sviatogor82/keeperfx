@@ -1207,6 +1207,13 @@ TbBool set_thing_spell_flags_f(struct Thing *thing, SpellKind spell_idx, GameTur
         cctrl->cleanse_flags = spconf->cleanse_flags;
         affected = true;
     }
+    if (flag_is_set(spconf->spell_flags, CSAfF_NoRebirth)
+    && (crconf->rebirth != 0)
+    && !creature_is_immune_to_spell_effect(thing, CSAfF_NoRebirth))
+    {
+        set_flag(cctrl->spell_flags, CSAfF_NoRebirth);
+        affected = true;
+    }
     if (!affected)
     {
         SYNCDBG(7, "%s: No spell flags %d to set on %s index %d", func_name, (uint)spconf->spell_flags, thing_model_name(thing), (int)thing->index);
@@ -1394,6 +1401,12 @@ TbBool clear_thing_spell_flags_f(struct Thing *thing, unsigned long spell_flags,
     {
         clear_flag(cctrl->spell_flags, CSAfF_SpellBlocks);
         cctrl->cleanse_flags = 0;
+        cleared = true;
+    }
+    if (flag_is_set(spell_flags, CSAfF_NoRebirth)
+    && creature_under_spell_effect(thing, CSAfF_NoRebirth))
+    {
+        clear_flag(cctrl->spell_flags, CSAfF_NoRebirth);
         cleared = true;
     }
     if (!cleared)
@@ -3304,7 +3317,8 @@ struct Thing* cause_creature_death(struct Thing *thing, CrDeathFlags flags)
 
     if ((!flag_is_set(flags,CrDed_NoEffects)) && (crconf->rebirth != 0)
      && (cctrl->lairtng_idx > 0) && (crconf->rebirth-1 <= cctrl->exp_level)
-        && (!flag_is_set(flags,CrDed_NoRebirth)) )
+        && (!flag_is_set(flags,CrDed_NoRebirth))
+        && (!flag_is_set(cctrl->spell_flags, CSAfF_NoRebirth)) )
     {
         creature_rebirth_at_lair(thing);
         return INVALID_THING;
