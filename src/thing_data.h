@@ -208,6 +208,10 @@ struct Thing {
         short health_bar_turns;
         short volley_repeat;
         TbBool volley_fire;
+        /* Stored inside existing Thing union; no serialized size change. */
+        unsigned char volley_scale_num;
+        unsigned char volley_scale_den;
+        unsigned short volley_first_turn;
       } creature;
 //TCls_Effect
       struct {

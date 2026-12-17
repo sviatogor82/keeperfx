@@ -20,6 +20,7 @@
 #include <assert.h>
 
 #include "thing_creature.h"
+#include "volley_timing.h"
 #include "globals.h"
 
 #include "bflib_math.h"
@@ -3754,18 +3755,44 @@ void thing_fire_shot(struct Thing *firing, struct Thing *target, ThingModel shot
         struct CreatureModelConfig* crconf = creature_stats_get_from_thing(firing);
         if (shotst->fire_logic == ShFL_Volley)
         {
-            if (!firing->creature.volley_fire)
+            if (firing->creature.volley_scale_den != 0 && cctrl->instance_id != CrInst_NULL
+                && creature_instance_info_get(cctrl->instance_id)->func_idx == 3
+                && creature_instance_info_get(cctrl->instance_id)->func_params[0] == shot_model)
             {
-                firing->creature.volley_fire = true;
-                firing->creature.volley_repeat = shotst->effect_amount - 1; // N x shots + (N - 1) x pauses and one shot is this one
-                cctrl->inst_action_turns += shotst->effect_spacing + 1; // because of post check
+                unsigned count = shotst->effect_amount ? shotst->effect_amount : 1;
+                if (!firing->creature.volley_fire)
+                {
+                    firing->creature.volley_fire = true;
+                    firing->creature.volley_repeat = count - 1;
+                }
+                else if (firing->creature.volley_repeat > 0)
+                    firing->creature.volley_repeat--;
+                else
+                    return;
+                if (firing->creature.volley_repeat > 0)
+                {
+                    unsigned n = count - firing->creature.volley_repeat;
+                    cctrl->inst_action_turns = firing->creature.volley_first_turn + volley_offset(n, shotst->effect_spacing,
+                        firing->creature.volley_scale_num, firing->creature.volley_scale_den);
+                }
+                // Leave action_turns at the last actual shot: no phantom cooldown refresh.
             }
             else
             {
-                cctrl->inst_action_turns += shotst->effect_spacing + 1;
-                if (firing->creature.volley_repeat == 0)
-                    return;
-                firing->creature.volley_repeat--;
+                // Legacy in-progress volleys and non-instance callers retain old behaviour.
+                if (!firing->creature.volley_fire)
+                {
+                    firing->creature.volley_fire = true;
+                    firing->creature.volley_repeat = shotst->effect_amount - 1;
+                    cctrl->inst_action_turns += shotst->effect_spacing + 1;
+                }
+                else
+                {
+                    cctrl->inst_action_turns += shotst->effect_spacing + 1;
+                    if (firing->creature.volley_repeat == 0)
+                        return;
+                    firing->creature.volley_repeat--;
+                }
             }
         }
 
@@ -4294,6 +4321,37 @@ void set_creature_instance(struct Thing *thing, CrInstance inst_idx, long targtn
             return;
         }
     }
+    unsigned volley_num = 0, volley_den = 0;
+    // Function 3 is creature_fire_shot (creature_instances_func_type).
+    if (inst_inf->func_idx == 3)
+    {
+        const struct ShotConfigStats* shotst = get_shot_model_stats(inst_inf->func_params[0]);
+        if (shotst->fire_logic == ShFL_Volley)
+        {
+            volley_num = creature_under_spell_effect(thing, CSAfF_Slow) ? 2 : 1;
+            volley_den = 1;
+            if (creature_under_spell_effect(thing, CSAfF_Speed))
+                volley_den = 2;
+            else if (creature_affected_by_slap(thing) || (!is_neutral_thing(thing) && player_uses_power_obey(thing->owner)))
+            {
+                volley_num *= 3;
+                volley_den = 4;
+            }
+            unsigned n = shotst->effect_amount ? shotst->effect_amount - 1 : 0;
+            uint32_t duration = volley_duration(itime, aitime, n, shotst->effect_spacing, volley_num, volley_den);
+            if (duration > 65535u)
+            {
+                ERRORLOG("Volley instance %d exceeds instance turn capacity", (int)inst_idx);
+                return;
+            }
+            itime = duration;
+        }
+    }
+    thing->creature.volley_fire = false;
+    thing->creature.volley_repeat = 0;
+    thing->creature.volley_scale_num = volley_num;
+    thing->creature.volley_scale_den = volley_den;
+    thing->creature.volley_first_turn = volley_den ? aitime : 0;
     cctrl->instance_id = inst_idx;
     cctrl->targtng_idx = targtng_idx;
     cctrl->inst_turn = 0;
