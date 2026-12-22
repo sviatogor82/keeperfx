@@ -33,6 +33,7 @@
 #include "thing_list.h"
 #include "thing_navigate.h"
 #include "creature_states.h"
+#include "creature_control.h"
 #include "config_creature.h"
 #include "config_terrain.h"
 #include "gui_soundmsgs.h"
@@ -232,38 +233,121 @@ long count_player_available_creatures_of_model(PlayerNumber plyr_idx, ThingModel
     return exempt + min(count, max(0, dungeon->max_creatures_attracted - count_creatures_for_attraction_limit(dungeon)));
 }
 
-// Only natural acquisition calls this gate. Ownership transfers and scripted spawns do not.
+// A line is the ordinary (0) line or the source model of the first L10 -> L1
+// boundary actually crossed by this individual. The stored original_model is
+// unchanged by GrowUp, ownership changes, resurrection and level transfers.
+// Derive the line from current CFG, rather than adding fields to the save.
+static TbBool evolution_model_valid(ThingModel model)
+{
+    return model > 0 && model < CREATURE_TYPES_MAX && model < game.conf.crtr_conf.model_count;
+}
+
+static ThingModel evolution_line_key(const struct Thing *creature)
+{
+    const struct CreatureControl *cctrl = creature_control_get_from_thing(creature);
+    if (!creature_control_exists(cctrl))
+        return 0;
+    ThingModel model = cctrl->original_model;
+    ThingModel line = 0;
+    // Bounded traversal: an invalid/disconnected origin or cyclic CFG must not
+    // invent a lineage. A directly created model belongs to the ordinary line.
+    for (int step = 0; step < CREATURE_TYPES_MAX && evolution_model_valid(model); ++step)
+    {
+        if (model == creature->model)
+            return line;
+        const struct CreatureModelConfig *cfg = creature_stats_get(model);
+        if (line == 0 && cfg->grow_up_level == 1)
+            line = model;
+        model = cfg->grow_up;
+    }
+    return 0;
+}
+
+// Check exactly one configured edge. Current ownership, not birth ownership,
+// determines participation. A Keeper supplies their own source creatures;
+// targets consume the quota across the whole map, separately for each line.
+static TbBool evolution_edge_allowed(const struct Dungeon *dungeon, ThingModel source,
+    ThingModel target, ThingModel source_line)
+{
+    const int32_t ratio = get_creature_evolution_ratio(source);
+    const TbBool same_tier = creature_stats_get(source)->grow_up_level == 1;
+    const ThingModel target_line = same_tier && source_line == 0 ? source : source_line;
+    if (!dungeon->creature_allowed[target])
+        return false;
+
+    TbBool descendant[CREATURE_TYPES_MAX] = {0};
+    // For an L10 -> L1 edge, descendants continue to occupy its quota even
+    // after further GrowUp. Own descendants also remain part of the original
+    // population: 10 Rogues at ratio 5 can yield 2 Knights (not just one).
+    ThingModel model = target;
+    while (evolution_model_valid(model) && !descendant[model])
+    {
+        if (model == source) // malformed cycle through the tested edge
+            return false;
+        descendant[model] = true;
+        if (!same_tier)
+            break;
+        model = creature_stats_get(model)->grow_up;
+    }
+    if (same_tier && evolution_model_valid(model))
+        return false; // cycle in downstream configuration
+
+    const struct StructureList *list = get_list_for_thing_class(TCls_Creature);
+    unsigned long visited = 0;
+    int64_t own_source = 0, global_target = 0;
+    for (ThingIndex idx = list->index; idx != 0; )
+    {
+        const struct Thing *creature = thing_get(idx);
+        if (thing_is_invalid(creature) || ++visited > THINGS_COUNT)
+            return false;
+        if (evolution_model_valid(creature->model) &&
+            (creature->model == source || descendant[creature->model]))
+        {
+            const ThingModel line = evolution_line_key(creature);
+            if (creature->model == source && line == source_line && creature->owner == dungeon->owner)
+                ++own_source;
+            if (descendant[creature->model] && line == target_line)
+            {
+                if (creature->owner != PLAYER_GOOD)
+                    ++global_target;
+                if (same_tier && creature->owner == dungeon->owner && creature->owner != PLAYER_GOOD)
+                    ++own_source;
+            }
+        }
+        idx = creature->next_of_class;
+    }
+    return own_source >= (int64_t)ratio * (global_target + 1);
+}
+
+// Portal acquisition creates a new individual in the ordinary line. A same-
+// tier predecessor never restricts its independent acquisition. Ordinary
+// incoming edges keep their 1.12 gate, scoped to the ordinary line.
 TbBool evolution_target_allowed(const struct Dungeon *dungeon, ThingModel target)
 {
-    if (dungeon_invalid(dungeon) || target <= 0 || target >= game.conf.crtr_conf.model_count)
+    if (dungeon_invalid(dungeon) || !evolution_model_valid(target))
         return false;
-    for (ThingModel source = 1; source < game.conf.crtr_conf.model_count; ++source)
+    for (ThingModel source = 1; evolution_model_valid(source); ++source)
     {
         const struct CreatureModelConfig *cfg = creature_stats_get(source);
-        if (get_creature_evolution_ratio(source) <= 0 || cfg->grow_up != target)
+        if (get_creature_evolution_ratio(source) <= 0 || cfg->grow_up != target || cfg->grow_up_level == 1)
             continue;
-        if (!dungeon->creature_allowed[target])
-            return false;
-        // Count current owners, including prisoners and neutrals, but exclude PLAYER_GOOD
-        // from the global evolution quota. Ownership transfers take effect immediately.
-        const struct StructureList *list = get_list_for_thing_class(TCls_Creature);
-        unsigned long visited = 0;
-        int64_t own_source = 0, global_target = 0;
-        for (ThingIndex idx = list->index; idx != 0; )
-        {
-            const struct Thing *creature = thing_get(idx);
-            if (thing_is_invalid(creature) || ++visited > THINGS_COUNT)
-                return false;
-            if (creature->model == target && creature->owner != PLAYER_GOOD)
-                ++global_target;
-            if (creature->model == source && creature->owner == dungeon->owner)
-                ++own_source;
-            idx = creature->next_of_class;
-        }
-        if (own_source < (int64_t)get_creature_evolution_ratio(source) * (global_target + 1))
+        if (!evolution_edge_allowed(dungeon, source, target, 0))
             return false;
     }
     return true;
+}
+
+// GrowUp and training must use the actual individual, not a portal candidate.
+TbBool evolution_creature_allowed(const struct Thing *creature, ThingModel target)
+{
+    if (thing_is_invalid(creature) || !evolution_model_valid(creature->model) || !evolution_model_valid(target))
+        return false;
+    const struct Dungeon *dungeon = get_dungeon(creature->owner);
+    if (dungeon_invalid(dungeon) || creature_stats_get(creature->model)->grow_up != target)
+        return false;
+    if (get_creature_evolution_ratio(creature->model) <= 0)
+        return true;
+    return evolution_edge_allowed(dungeon, creature->model, target, evolution_line_key(creature));
 }
 
 TbBool creature_will_generate_for_dungeon(const struct Dungeon * dungeon, ThingModel crmodel)

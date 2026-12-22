@@ -63,7 +63,7 @@ TbBool creature_can_be_trained(const struct Thing *thing)
         return false;
     // If its model can train, check if this one can gain more experience
     if (cctrl->exp_level >= CREATURE_MAX_LEVEL - 1 && get_creature_evolution_ratio(thing->model) > 0 &&
-        !evolution_target_allowed(get_dungeon(thing->owner), crconf->grow_up))
+        !evolution_creature_allowed(thing, crconf->grow_up))
         return false;
     return creature_can_gain_experience(thing);
 }
