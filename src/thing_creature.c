@@ -3337,9 +3337,10 @@ static ThingModel creature_pool_base_model(ThingModel model)
     return model;
 }
 
-static void return_removed_creature_to_pool(ThingModel model, CrDeathFlags flags)
+static void return_removed_creature_to_pool(ThingModel model, PlayerNumber owner, CrDeathFlags flags)
 {
-    if (flag_is_set(game.mode_flags, MFlg_DeadBackToPool) && !flag_is_set(flags, CrDed_NoPoolReturn))
+    // Hero-faction creatures never replenish the shared recruitment pool.
+    if (owner != PLAYER_GOOD && flag_is_set(game.mode_flags, MFlg_DeadBackToPool) && !flag_is_set(flags, CrDed_NoPoolReturn))
         add_creature_to_pool(creature_pool_base_model(model), 1);
 }
 
@@ -3384,7 +3385,7 @@ struct Thing* cause_creature_death(struct Thing *thing, CrDeathFlags flags)
             memcpy(&dungeon->last_eventful_death_location, &thing->mappos, sizeof(struct Coord3d));
         }
     }
-    return_removed_creature_to_pool(crmodel, flags);
+    return_removed_creature_to_pool(crmodel, thing->owner, flags);
     if (flag_is_set(flags, CrDed_NoEffects))
     {
         delete_thing_structure(thing, 0);

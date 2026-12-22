@@ -25,6 +25,7 @@
 #include "room_data.h"
 #include "room_lair.h"
 #include "player_data.h"
+#include "player_instances.h"
 #include "dungeon_data.h"
 #include "dungeon_stats.h"
 #include "player_utils.h"
@@ -243,7 +244,8 @@ TbBool evolution_target_allowed(const struct Dungeon *dungeon, ThingModel target
             continue;
         if (!dungeon->creature_allowed[target])
             return false;
-        // Class list includes prisoners, neutral and hero creatures and ownership transitions.
+        // Count current owners, including prisoners and neutrals, but exclude PLAYER_GOOD
+        // from the global evolution quota. Ownership transfers take effect immediately.
         const struct StructureList *list = get_list_for_thing_class(TCls_Creature);
         unsigned long visited = 0;
         int64_t own_source = 0, global_target = 0;
@@ -252,7 +254,7 @@ TbBool evolution_target_allowed(const struct Dungeon *dungeon, ThingModel target
             const struct Thing *creature = thing_get(idx);
             if (thing_is_invalid(creature) || ++visited > THINGS_COUNT)
                 return false;
-            if (creature->model == target)
+            if (creature->model == target && creature->owner != PLAYER_GOOD)
                 ++global_target;
             if (creature->model == source && creature->owner == dungeon->owner)
                 ++own_source;
