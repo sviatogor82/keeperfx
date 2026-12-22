@@ -293,7 +293,7 @@ TngUpdateRet update_dead_creature(struct Thing *thing)
     return move_dead_creature(thing);;
 }
 
-long find_item_in_dead_creature_list(struct Dungeon *dungeon, ThingModel crmodel, CrtrExpLevel exp_level)
+long find_item_in_dead_creature_list(struct Dungeon *dungeon, ThingModel crmodel, CrtrExpLevel exp_level, ThingModel original_model, unsigned short origin_flags)
 {
     if (dungeon_invalid(dungeon))
         return -1;
@@ -301,7 +301,8 @@ long find_item_in_dead_creature_list(struct Dungeon *dungeon, ThingModel crmodel
     while (i >= 0)
     {
         struct CreatureStorage* cstore = &dungeon->dead_creatures[i];
-        if ((cstore->model == crmodel) && (cstore->exp_level == exp_level))
+        if (cstore->model == crmodel && cstore->exp_level == exp_level &&
+            cstore->original_model == original_model && cstore->origin_flags == origin_flags)
         {
           return i;
         }
@@ -310,7 +311,7 @@ long find_item_in_dead_creature_list(struct Dungeon *dungeon, ThingModel crmodel
     return -1;
 }
 
-TbBool add_item_to_dead_creature_list(struct Dungeon *dungeon, ThingModel crmodel, CrtrExpLevel exp_level)
+static TbBool add_item_to_dead_creature_list(struct Dungeon *dungeon, ThingModel crmodel, CrtrExpLevel exp_level, ThingModel original_model, unsigned short origin_flags)
 {
     SYNCDBG(18,"Starting");
     if (dungeon_invalid(dungeon))
@@ -319,7 +320,7 @@ TbBool add_item_to_dead_creature_list(struct Dungeon *dungeon, ThingModel crmode
         return false;
     }
     // Check if the creature of same type is in list
-    long i = find_item_in_dead_creature_list(dungeon, crmodel, exp_level);
+    long i = find_item_in_dead_creature_list(dungeon, crmodel, exp_level, original_model, origin_flags);
     struct CreatureStorage* cstore;
     if (i >= 0)
     {
@@ -343,12 +344,14 @@ TbBool add_item_to_dead_creature_list(struct Dungeon *dungeon, ThingModel crmode
     cstore = &dungeon->dead_creatures[i];
     cstore->model = crmodel;
     cstore->exp_level = exp_level;
+    cstore->original_model = original_model;
+    cstore->origin_flags = origin_flags;
     cstore->count = 0;
     SYNCDBG(19,"Finished");
     return true;
 }
 
-TbBool remove_item_from_dead_creature_list(struct Dungeon *dungeon, ThingModel crmodel, CrtrExpLevel exp_level)
+TbBool remove_item_from_dead_creature_list(struct Dungeon *dungeon, long rmpos)
 {
     SYNCDBG(18,"Starting");
     if (dungeon_invalid(dungeon))
@@ -357,8 +360,7 @@ TbBool remove_item_from_dead_creature_list(struct Dungeon *dungeon, ThingModel c
         return false;
     }
     struct CreatureStorage* cstore;
-    long rmpos = find_item_in_dead_creature_list(dungeon, crmodel, exp_level);
-    if (rmpos < 0)
+    if (rmpos < 0 || rmpos >= dungeon->dead_creatures_count || rmpos >= DEAD_CREATURES_MAX_COUNT)
     {
         return false;
     }
@@ -374,8 +376,7 @@ TbBool remove_item_from_dead_creature_list(struct Dungeon *dungeon, ThingModel c
             memcpy(&dungeon->dead_creatures[i], &dungeon->dead_creatures[i + 1], sizeof(struct CreatureStorage));
         }
         cstore = &dungeon->dead_creatures[DEAD_CREATURES_MAX_COUNT - 1];
-        cstore->model = 0;
-        cstore->exp_level = 0;
+        memset(cstore, 0, sizeof(struct CreatureStorage));
         if (dungeon->dead_creature_idx > 0)
         {
             dungeon->dead_creature_idx--;
@@ -397,7 +398,8 @@ TbBool update_dead_creatures_list(struct Dungeon *dungeon, const struct Thing *t
         WARNLOG("Invalid victim creature control");
         return false;
     }
-    return add_item_to_dead_creature_list(dungeon, thing->model, cctrl->exp_level);
+    return add_item_to_dead_creature_list(dungeon, thing->model, cctrl->exp_level,
+        cctrl->original_model, cctrl->creature_control_flags & CCFlg_PoolOriginMask);
 }
 
 TbBool creature_can_be_resurrected(const struct Thing* thing)

@@ -1400,18 +1400,16 @@ static int script_transfer_creature(PlayerNumber plyr_idx, ThingModel crmodel, l
     short transferred = 0;
     struct Thing* thing;
     struct Dungeon* dungeon;
-    struct CreatureControl* cctrl;
     for (int i = 0; i < count; i++)
     {
         thing = script_get_creature_by_criteria(plyr_idx, crmodel, criteria);
-        cctrl = creature_control_get_from_thing(thing);
-        if ((!thing_exists(thing)) && (i == 0))
+        if (!thing_exists(thing))
         {
             SYNCDBG(5, "No matching player %d creature of model %d found to transfer.", (int)plyr_idx, (int)crmodel);
             break;
         }
 
-        if (add_transfered_creature(plyr_idx, thing->model, cctrl->exp_level, cctrl->creature_name))
+        if (add_transfered_creature(plyr_idx, thing))
         {
             transferred++;
             dungeon = get_dungeon(plyr_idx);
@@ -1419,7 +1417,7 @@ static int script_transfer_creature(PlayerNumber plyr_idx, ThingModel crmodel, l
             remove_thing_from_power_hand_list(thing, plyr_idx);
             struct SpecialConfigStats* specst = get_special_model_stats(SpcKind_TrnsfrCrtr);
             create_used_effect_or_element(&thing->mappos, specst->effect_id, plyr_idx, thing->index);
-            kill_creature(thing, INVALID_THING, -1, CrDed_NoEffects | CrDed_NotReallyDying);
+            kill_creature(thing, INVALID_THING, -1, CrDed_NoEffects | CrDed_NotReallyDying | CrDed_NoPoolReturn);
         }
     }
     return transferred;

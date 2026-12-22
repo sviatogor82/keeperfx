@@ -18,6 +18,7 @@
 /******************************************************************************/
 #include "pre_inc.h"
 #include "game_saves.h"
+#include <stddef.h>
 
 #include "globals.h"
 #include "bflib_basics.h"
@@ -661,7 +662,7 @@ short load_continue_game(void)
     return true;
 }
 
-TbBool add_transfered_creature(PlayerNumber plyr_idx, ThingModel model, CrtrExpLevel exp_level, char *name)
+TbBool add_transfered_creature(PlayerNumber plyr_idx, const struct Thing *thing)
 {
     struct Dungeon* dungeon = get_dungeon(plyr_idx);
     if (dungeon_invalid(dungeon))
@@ -670,11 +671,19 @@ TbBool add_transfered_creature(PlayerNumber plyr_idx, ThingModel model, CrtrExpL
         return false;
     }
 
-    short i = dungeon->creatures_transferred; //makes sure it fits 255 units
-
-    intralvl.transferred_creatures[plyr_idx][i].model = model;
-    intralvl.transferred_creatures[plyr_idx][i].exp_level = exp_level;
-    strcpy(intralvl.transferred_creatures[plyr_idx][i].creature_name, name);
+    const int i = dungeon->creatures_transferred;
+    if (i < 0 || i >= TRANSFER_CREATURE_STORAGE_COUNT || !thing_exists(thing) ||
+        !thing_is_creature(thing))
+        return false;
+    const struct CreatureControl *cctrl = creature_control_get_from_thing(thing);
+    if (!creature_control_exists(cctrl))
+        return false;
+    struct CreatureStorage *store = &intralvl.transferred_creatures[plyr_idx][i];
+    store->model = thing->model;
+    store->exp_level = cctrl->exp_level;
+    store->original_model = cctrl->original_model;
+    store->origin_flags = cctrl->creature_control_flags & CCFlg_PoolOriginMask;
+    strcpy(store->creature_name, cctrl->creature_name);
     return true;
 }
 
@@ -684,8 +693,7 @@ void clear_transfered_creatures(void)
     {
         for (int i = 0; i < TRANSFER_CREATURE_STORAGE_COUNT; i++)
         {
-            intralvl.transferred_creatures[p][i].model = 0;
-            intralvl.transferred_creatures[p][i].exp_level = 0;
+            memset(&intralvl.transferred_creatures[p][i], 0, sizeof(struct CreatureStorage));
         }
     }
 }

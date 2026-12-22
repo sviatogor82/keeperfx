@@ -83,6 +83,8 @@ enum CreatureControlFlags {
     CCFlg_TempleReward  = 0x200,
     CCFlg_DiseaseTreatment = 0x400,
     CCFlg_DiseaseTreated = 0x800,
+    CCFlg_BornAsHero    = 0x1000, // Initially created for PLAYER_GOOD.
+    CCFlg_PoolOriginMask = CCFlg_BornAsHero | CCFlg_TempleReward,
 };
 
 /* The creature will not move if any of these flags are set. */
@@ -424,6 +426,7 @@ struct CreatureControl {
     SpellKind active_timebomb_spell;
     short vertical_speed;
     GameTurnDelta hand_blocked_turns;
+    ThingModel original_model; // Model at initial creation; inherited across GrowUp.
 };
 
 struct Persons {

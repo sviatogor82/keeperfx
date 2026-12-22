@@ -174,16 +174,14 @@ static int lua_Transfer_creature(lua_State *L)
 {
     struct Thing* thing = luaL_checkCreature(L, 1);
 
-    struct CreatureControl* cctrl = creature_control_get_from_thing(thing);
-
-    if (add_transfered_creature(thing->owner, thing->model, cctrl->exp_level, cctrl->creature_name))
+    if (add_transfered_creature(thing->owner, thing))
     {
         struct Dungeon* dungeon = get_dungeon(thing->owner);
         dungeon->creatures_transferred++;
         remove_thing_from_power_hand_list(thing, thing->owner);
         struct SpecialConfigStats* specst = get_special_model_stats(SpcKind_TrnsfrCrtr);
         create_used_effect_or_element(&thing->mappos, specst->effect_id, thing->owner, thing->index);
-        kill_creature(thing, INVALID_THING, -1, CrDed_NoEffects | CrDed_NotReallyDying);
+        kill_creature(thing, INVALID_THING, -1, CrDed_NoEffects | CrDed_NotReallyDying | CrDed_NoPoolReturn);
     }
     return 0;
 }

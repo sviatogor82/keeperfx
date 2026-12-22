@@ -638,7 +638,7 @@ void activate_dungeon_special(struct Thing *cratetng, struct PlayerInfo *player)
     }
 }
 
-void resurrect_creature(struct Thing *boxtng, PlayerNumber owner, ThingModel crmodel, CrtrExpLevel exp_level)
+void resurrect_creature(struct Thing *boxtng, PlayerNumber owner, ThingModel crmodel, CrtrExpLevel exp_level, ThingModel original_model, unsigned short origin_flags)
 {
     if (!thing_exists(boxtng) || (box_thing_to_special(boxtng) != SpcKind_Resurrect) ) {
         ERRORMSG("Invalid resurrect box object!");
@@ -649,9 +649,20 @@ void resurrect_creature(struct Thing *boxtng, PlayerNumber owner, ThingModel crm
         SYNCLOG("Unable to resurrect creature %s due to map creature limit", creature_code_name(crmodel));
         return;
     }
+    struct Dungeon *dungeon = get_players_num_dungeon(owner);
+    // Identify the selected origin group even if other deaths move the rows
+    // between the GUI click and processing the network action.
+    const long dead_index = find_item_in_dead_creature_list(dungeon, crmodel, exp_level, original_model, origin_flags);
+    if (dead_index < 0 || dead_index >= DEAD_CREATURES_MAX_COUNT)
+        return;
+    const struct CreatureStorage *store = &dungeon->dead_creatures[dead_index];
     struct Thing* creatng = create_creature(&boxtng->mappos, crmodel, owner);
     if (!thing_is_invalid(creatng))
     {
+        struct CreatureControl *ctrl = creature_control_get_from_thing(creatng);
+        ctrl->original_model = store->original_model;
+        ctrl->creature_control_flags = (ctrl->creature_control_flags & ~CCFlg_PoolOriginMask) |
+            (store->origin_flags & CCFlg_PoolOriginMask);
         init_creature_level(creatng, exp_level);
         if (is_my_player_number(owner))
           output_message(SMsg_CommonAcknowledge, 0);
@@ -661,7 +672,7 @@ void resurrect_creature(struct Thing *boxtng, PlayerNumber owner, ThingModel crm
     remove_events_thing_is_attached_to(boxtng);
     force_any_creature_dragging_owned_thing_to_drop_it(boxtng);
     if ((game.conf.rules[owner].game.classic_bugs_flags & ClscBug_ResurrectForever) == 0) {
-        remove_item_from_dead_creature_list(get_players_num_dungeon(owner), crmodel, exp_level);
+        remove_item_from_dead_creature_list(dungeon, dead_index);
     }
     delete_thing_structure(boxtng, 0);
 }
@@ -689,13 +700,11 @@ void transfer_creature(struct Thing *boxtng, struct Thing *transftng, unsigned c
         return;
     }
 
-    struct CreatureControl* cctrl = creature_control_get_from_thing(transftng);
-    if (add_transfered_creature(plyr_idx, transftng->model, cctrl->exp_level,cctrl->creature_name))
-    {
-        dungeon->creatures_transferred++;
-    }
+    if (!add_transfered_creature(plyr_idx, transftng))
+        return;
+    dungeon->creatures_transferred++;
     remove_thing_from_power_hand_list(transftng, plyr_idx);
-    kill_creature(transftng, INVALID_THING, -1, CrDed_NoEffects|CrDed_NotReallyDying);
+    kill_creature(transftng, INVALID_THING, -1, CrDed_NoEffects|CrDed_NotReallyDying|CrDed_NoPoolReturn);
     if (!from_script)
     {
         struct SpecialConfigStats* specst = get_special_model_stats(SpcKind_TrnsfrCrtr);
@@ -782,7 +791,11 @@ long create_transferred_creatures_on_level(void)
                 }
                 init_creature_level(creatng, intralvl.transferred_creatures[p][i].exp_level);
                 cctrl = creature_control_get_from_thing(creatng);
-                strcpy(cctrl->creature_name, intralvl.transferred_creatures[p][i].creature_name);
+                const struct CreatureStorage *store = &intralvl.transferred_creatures[p][i];
+                cctrl->original_model = store->original_model;
+                cctrl->creature_control_flags = (cctrl->creature_control_flags & ~CCFlg_PoolOriginMask) |
+                    (store->origin_flags & CCFlg_PoolOriginMask);
+                strcpy(cctrl->creature_name, store->creature_name);
                 creature_created++;
             }
         }

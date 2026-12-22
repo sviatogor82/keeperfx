@@ -63,6 +63,7 @@ enum GameLoadStatus {
 #pragma pack(1)
 
 struct Game;
+struct Thing;
 
 enum CatalogueEntryFlags {
     CEF_InUse       = 0x0001,
@@ -114,7 +115,7 @@ TbBool save_catalogue_slot_disable(unsigned int slot_idx);
 TbBool load_game_save_catalogue(void);
 TbBool fill_game_catalogue_slot(long slot_num,const char *textname);
 /******************************************************************************/
-TbBool add_transfered_creature(PlayerNumber plyr_idx, ThingModel model, CrtrExpLevel exp_level, char *name);
+TbBool add_transfered_creature(PlayerNumber plyr_idx, const struct Thing *thing);
 void clear_transfered_creatures(void);
 /******************************************************************************/
 LevelNumber move_campaign_to_next_level(void);

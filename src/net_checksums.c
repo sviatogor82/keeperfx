@@ -89,6 +89,11 @@ TbBigChecksum get_thing_checksum(const struct Thing* thing) {
     CHECKSUM_ADD(checksum, thing->veloc_push_add.x.val);
     CHECKSUM_ADD(checksum, thing->veloc_push_add.y.val);
     CHECKSUM_ADD(checksum, thing->veloc_push_add.z.val);
+    if (thing_is_creature(thing)) {
+        const struct CreatureControl* origin = creature_control_get_from_thing(thing);
+        CHECKSUM_ADD(checksum, origin->original_model);
+        CHECKSUM_ADD(checksum, origin->creature_control_flags & CCFlg_PoolOriginMask);
+    }
     if (thing_is_creature_special_digger(thing)) {
         struct CreatureControl* cctrl = creature_control_get_from_thing(thing);
         CHECKSUM_ADD(checksum, cctrl->moveto_pos.x.val);

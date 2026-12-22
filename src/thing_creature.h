@@ -69,6 +69,8 @@ struct CreatureStorage {
     CrtrExpLevel exp_level;
     unsigned char count;
     char creature_name[CREATURE_NAME_MAX];
+    ThingModel original_model;
+    unsigned short origin_flags; // CCFlg_PoolOriginMask, retained during transfer/resurrection.
 };
 
 #pragma pack()

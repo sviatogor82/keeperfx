@@ -136,7 +136,7 @@ void select_resurrect_creature(struct GuiButton *gbtn)
     {
         struct CreatureStorage* cstore = &dungeon->dead_creatures[i];
         struct Packet* pckt = get_packet(my_player_number);
-        set_packet_action(pckt, PckA_ResurrectCrtr, dungeon_special_selected, dungeon->owner | (cstore->model << 4) | (cstore->exp_level << 12), 0, 0);
+        set_packet_action(pckt, PckA_ResurrectCrtr, dungeon_special_selected, dungeon->owner | (cstore->model << 4) | (cstore->exp_level << 12), cstore->original_model, cstore->origin_flags);
         turn_off_menu(GMnu_RESURRECT_CREATURE);
     }
 }

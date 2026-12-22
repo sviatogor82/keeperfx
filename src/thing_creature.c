@@ -3304,44 +3304,21 @@ unsigned long remove_parent_thing_from_things_in_list(struct StructureList *list
     return n;
 }
 
-// Follow explicit GrowUp links backwards, irrespective of the level or ratio.
-// A random target is not an explicit ancestry link. Invalid graphs must not
-// pick an arbitrary ancestor or loop indefinitely.
-static ThingModel creature_pool_base_model(ThingModel model)
+// Pool credits follow the individual, not the current evolution graph.
+static void return_removed_creature_to_pool(const struct Thing *thing, const struct CreatureControl *cctrl, CrDeathFlags flags)
 {
-    const int32_t count = game.conf.crtr_conf.model_count;
-    if (model <= 0 || model >= count || model >= CREATURE_TYPES_MAX ||
-        model == CREATURE_NOT_A_DIGGER || count > CREATURE_TYPES_MAX)
-        return model;
+    if (thing->owner == PLAYER_GOOD || !flag_is_set(game.mode_flags, MFlg_DeadBackToPool) ||
+        flag_is_set(flags, CrDed_NoPoolReturn) ||
+        (cctrl->creature_control_flags & CCFlg_PoolOriginMask))
+        return;
 
-    ThingModel current = model;
-    for (int32_t depth = 0; depth < count; ++depth)
+    const ThingModel model = cctrl->original_model;
+    if (model <= 0 || model >= game.conf.crtr_conf.model_count || model >= CREATURE_TYPES_MAX)
     {
-        ThingModel parent = 0;
-        for (ThingModel source = 1; source < count; ++source)
-        {
-            if (source == CREATURE_NOT_A_DIGGER || creature_stats_get(source)->grow_up != current)
-                continue;
-            if (parent != 0)
-            {
-                WARNLOG("Ambiguous GrowUp ancestry for creature model %d; retaining pool model %d", (int)current, (int)model);
-                return model;
-            }
-            parent = source;
-        }
-        if (parent == 0)
-            return current;
-        current = parent;
+        WARNLOG("Invalid original pool model %d for creature %d; no pool credit", (int)model, (int)thing->index);
+        return;
     }
-    WARNLOG("Cyclic GrowUp ancestry for creature model %d; retaining its pool model", (int)model);
-    return model;
-}
-
-static void return_removed_creature_to_pool(ThingModel model, PlayerNumber owner, CrDeathFlags flags)
-{
-    // Hero-faction creatures never replenish the shared recruitment pool.
-    if (owner != PLAYER_GOOD && flag_is_set(game.mode_flags, MFlg_DeadBackToPool) && !flag_is_set(flags, CrDed_NoPoolReturn))
-        add_creature_to_pool(creature_pool_base_model(model), 1);
+    add_creature_to_pool(model, 1);
 }
 
 struct Thing* cause_creature_death(struct Thing *thing, CrDeathFlags flags)
@@ -3349,7 +3326,6 @@ struct Thing* cause_creature_death(struct Thing *thing, CrDeathFlags flags)
     struct CreatureControl* cctrl = creature_control_get_from_thing(thing);
     anger_set_creature_anger_all_types(thing, 0);
     remove_parent_thing_from_things_in_list(&game.thing_lists[TngList_Shots],thing->index);
-    ThingModel crmodel = thing->model;
     struct CreatureModelConfig* crconf = creature_stats_get_from_thing(thing);
     if (!thing_exists(thing))
     {
@@ -3385,7 +3361,7 @@ struct Thing* cause_creature_death(struct Thing *thing, CrDeathFlags flags)
             memcpy(&dungeon->last_eventful_death_location, &thing->mappos, sizeof(struct Coord3d));
         }
     }
-    return_removed_creature_to_pool(crmodel, thing->owner, flags);
+    return_removed_creature_to_pool(thing, cctrl, flags);
     if (flag_is_set(flags, CrDed_NoEffects))
     {
         delete_thing_structure(thing, 0);
@@ -5035,6 +5011,9 @@ struct Thing *create_creature(struct Coord3d *pos, ThingModel model, PlayerNumbe
         return INVALID_THING;
     }
     struct CreatureControl *cctrl = allocate_free_control_structure();
+    cctrl->original_model = model;
+    if (owner == PLAYER_GOOD)
+        cctrl->creature_control_flags |= CCFlg_BornAsHero;
     crtng->ccontrol_idx = cctrl->index;
     crtng->class_id = TCls_Creature;
     crtng->model = model;
@@ -7916,8 +7895,12 @@ TbBool grow_up_creature(struct Thing *thing, ThingModel grow_up_model, CrtrExpLe
     {
         set_creature_level(newtng, grow_up_level - 1);
     }
-    creature_control_get_from_thing(newtng)->creature_control_flags |=
-        creature_control_get_from_thing(thing)->creature_control_flags & CCFlg_TempleReward;
+    // Copy, rather than OR, the original flags: current ownership is not birth ownership.
+    const struct CreatureControl *origin = creature_control_get_from_thing(thing);
+    struct CreatureControl *next = creature_control_get_from_thing(newtng);
+    next->original_model = origin->original_model;
+    next->creature_control_flags = (next->creature_control_flags & ~CCFlg_PoolOriginMask) |
+        (origin->creature_control_flags & CCFlg_PoolOriginMask);
     transfer_creature_data_and_gold(thing, newtng); // Transfer the blood type, creature name, kill count, joined age and carried gold to the new creature.
     update_creature_health_to_max(newtng);
     struct CreatureControl *cctrl = creature_control_get_from_thing(newtng);

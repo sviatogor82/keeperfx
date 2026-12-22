@@ -1145,7 +1145,7 @@ TbBool process_players_dungeon_control_packet_action(long plyr_idx)
         break;
     case PckA_ResurrectCrtr:
         resurrect_creature(thing_get(pckt->actn_par1), (pckt->actn_par2) & 0x0F, (pckt->actn_par2 >> 4) & 0xFF,
-            (pckt->actn_par2 >> 12) & 0x0F);
+            (pckt->actn_par2 >> 12) & 0x0F, pckt->actn_par3, pckt->actn_par4);
         break;
     case PckA_TransferCreatr:
         transfer_creature(thing_get(pckt->actn_par1), thing_get(pckt->actn_par2), plyr_idx);
