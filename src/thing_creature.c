@@ -3304,6 +3304,45 @@ unsigned long remove_parent_thing_from_things_in_list(struct StructureList *list
     return n;
 }
 
+// Follow explicit GrowUp links backwards, irrespective of the level or ratio.
+// A random target is not an explicit ancestry link. Invalid graphs must not
+// pick an arbitrary ancestor or loop indefinitely.
+static ThingModel creature_pool_base_model(ThingModel model)
+{
+    const int32_t count = game.conf.crtr_conf.model_count;
+    if (model <= 0 || model >= count || model >= CREATURE_TYPES_MAX ||
+        model == CREATURE_NOT_A_DIGGER || count > CREATURE_TYPES_MAX)
+        return model;
+
+    ThingModel current = model;
+    for (int32_t depth = 0; depth < count; ++depth)
+    {
+        ThingModel parent = 0;
+        for (ThingModel source = 1; source < count; ++source)
+        {
+            if (source == CREATURE_NOT_A_DIGGER || creature_stats_get(source)->grow_up != current)
+                continue;
+            if (parent != 0)
+            {
+                WARNLOG("Ambiguous GrowUp ancestry for creature model %d; retaining pool model %d", (int)current, (int)model);
+                return model;
+            }
+            parent = source;
+        }
+        if (parent == 0)
+            return current;
+        current = parent;
+    }
+    WARNLOG("Cyclic GrowUp ancestry for creature model %d; retaining its pool model", (int)model);
+    return model;
+}
+
+static void return_removed_creature_to_pool(ThingModel model, CrDeathFlags flags)
+{
+    if (flag_is_set(game.mode_flags, MFlg_DeadBackToPool) && !flag_is_set(flags, CrDed_NoPoolReturn))
+        add_creature_to_pool(creature_pool_base_model(model), 1);
+}
+
 struct Thing* cause_creature_death(struct Thing *thing, CrDeathFlags flags)
 {
     struct CreatureControl* cctrl = creature_control_get_from_thing(thing);
@@ -3345,36 +3384,25 @@ struct Thing* cause_creature_death(struct Thing *thing, CrDeathFlags flags)
             memcpy(&dungeon->last_eventful_death_location, &thing->mappos, sizeof(struct Coord3d));
         }
     }
+    return_removed_creature_to_pool(crmodel, flags);
     if (flag_is_set(flags, CrDed_NoEffects))
     {
-        if (flag_is_set(game.mode_flags, MFlg_DeadBackToPool))
-        {
-            add_creature_to_pool(crmodel, 1);
-        }
         delete_thing_structure(thing, 0);
     } else
     if (!creature_model_bleeds(thing->model))
     {
         // Non-bleeding creatures have no flesh explosion effects
-        if ((game.mode_flags & MFlg_DeadBackToPool) != 0)
-            add_creature_to_pool(crmodel, 1);
         return creature_death_as_nature_intended(thing);
     } else
     if (creature_under_spell_effect(thing, CSAfF_Freeze))
     {
-        if ((game.mode_flags & MFlg_DeadBackToPool) != 0)
-            add_creature_to_pool(crmodel, 1);
         return thing_death_ice_explosion(thing);
     } else
     if (shot_model_makes_flesh_explosion(cctrl->shot_model))
     {
-        if ((game.mode_flags & MFlg_DeadBackToPool) != 0)
-            add_creature_to_pool(crmodel, 1);
         return thing_death_flesh_explosion(thing);
     } else
     {
-        if ((game.mode_flags & MFlg_DeadBackToPool) != 0)
-            add_creature_to_pool(crmodel, 1);
         return creature_death_as_nature_intended(thing);
     }
     return INVALID_THING;
@@ -7927,7 +7955,7 @@ TbBool grow_up_creature(struct Thing *thing, ThingModel grow_up_model, CrtrExpLe
             ERRORLOG("Picked up thing is not in player hand list");
         }
     }
-    kill_creature(thing, INVALID_THING, -1, CrDed_NoEffects | CrDed_NoUnconscious | CrDed_NotReallyDying);
+    kill_creature(thing, INVALID_THING, -1, CrDed_NoEffects | CrDed_NoUnconscious | CrDed_NotReallyDying | CrDed_NoPoolReturn);
     return true;
 }
 
