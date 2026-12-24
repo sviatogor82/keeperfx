@@ -45,6 +45,7 @@
 #include "power_hand.h"
 #include "room_data.h"
 #include "spdigger_stack.h"
+#include "tasks_list.h"
 #include "thing_navigate.h"
 #include "thing_traps.h"
 
@@ -363,6 +364,14 @@ long computer_finds_nearest_room_to_gold(struct Computer2 *comp, struct Coord3d 
         SYNCDBG(18,"Valid vein at (%d,%d)",(int)gldlook->stl_x,(int)gldlook->stl_y);
         if ((gldlook->player_interested[dungeon->owner] & 0x03) != 0)
             continue;
+        if (gldlook->stl_x >= 0 && gldlook->stl_y >= 0 &&
+            gldlook->stl_x < game.map_subtiles_x && gldlook->stl_y < game.map_subtiles_y)
+        {
+            const struct SlabMap *slb = get_slabmap_for_subtile(gldlook->stl_x, gldlook->stl_y);
+            if (slb->kind == SlbT_GEMS && gldlook->num_gold_slabs == 0 &&
+                find_from_task_list(dungeon->owner, get_subtile_number(gldlook->stl_x, gldlook->stl_y)) >= 0)
+                continue;
+        }
         SYNCDBG(8,"Searching for place to reach (%d,%d)",(int)gldlook->stl_x,(int)gldlook->stl_y);
         lookups_checked++;
         struct Room *room = INVALID_ROOM;
@@ -1411,7 +1420,11 @@ TbBool process_checks(struct Computer2 *comp)
         if ((ccheck->flags & ComChk_Unkn0001) == 0)
         {
             long delta = (get_gameturn() - ccheck->last_run_turn);
-            if ((delta > ccheck->turns_interval) && (computer_check_func_list[ccheck->func] != NULL))
+            long interval = ccheck->turns_interval;
+            if (computer_check_func_list[ccheck->func] == computer_check_no_imps &&
+                ccheck->tertiary_parameter > 0 && interval > 20)
+                interval = 20;
+            if ((delta > interval) && (computer_check_func_list[ccheck->func] != NULL))
             {
                 SYNCDBG(8,"Executing check %ld, \"%s\"",i,ccheck->name);
                 computer_check_func_list[ccheck->func](comp, ccheck);
@@ -1525,6 +1538,93 @@ TbBool process_processes_and_task(struct Computer2 *comp)
   return true;
 }
 
+/* Count the usable sides of a revealed valuable slab on our own territory.
+ * This is the same geometry used for automatic marking and workforce demand.
+ * Individual diggers still perform the normal navigation/position checks. */
+int computer_count_exposed_valuable_faces(PlayerNumber owner, MapSlabCoord x, MapSlabCoord y)
+{
+    if (x < 0 || y < 0 || x >= game.map_tiles_x || y >= game.map_tiles_y)
+        return 0;
+    const struct SlabMap *slb = get_slabmap_block(x, y);
+    const struct SlabConfigStats *stats = get_slab_stats(slb);
+    if (!stats->is_diggable || !flag_is_set(stats->block_flags, SlbAtFlg_Valuable))
+        return 0;
+    if (slabmap_owner(slb) != owner && slabmap_owner(slb) != game.neutral_player_num)
+        return 0;
+    MapSubtlCoord stl_x = slab_subtile_center(x);
+    MapSubtlCoord stl_y = slab_subtile_center(y);
+    if (!subtile_revealed(stl_x, stl_y, owner))
+        return 0;
+    static const int dx[4] = {-1, 1, 0, 0};
+    static const int dy[4] = {0, 0, -1, 1};
+    int faces = 0;
+    for (int side = 0; side < 4; ++side)
+    {
+        MapSlabCoord nx = x + dx[side];
+        MapSlabCoord ny = y + dy[side];
+        if (nx < 0 || ny < 0 || nx >= game.map_tiles_x || ny >= game.map_tiles_y)
+            continue;
+        const struct SlabMap *adj = get_slabmap_block(nx, ny);
+        if (slabmap_owner(adj) != owner || !get_slab_stats(adj)->is_safe_land)
+            continue;
+        if (valid_dig_position(owner, stl_x + 2 * dx[side], stl_y + 2 * dy[side]))
+            ++faces;
+    }
+    return faces;
+}
+
+/* Exposed resources require map work orders, not a tunnel process. Submit ALL
+ * available orders in one pass. Like the original bulk gem marking in
+ * task_dig_to_gold, this uses game_action rather than consuming the single
+ * strategic action budget for each slab. No financial or treasury gate. */
+#define EXPOSED_GOLD_CHECK_INTERVAL 50
+
+static int computer_mark_exposed_gold(struct Computer2 *comp)
+{
+    struct Dungeon *dungeon = comp->dungeon;
+    PlayerNumber owner = dungeon->owner;
+    if (!player_has_heart(owner) || dungeon->task_count >= MAPTASKS_COUNT)
+        return 0;
+    TbBool gold_enabled = false;
+    for (int i = 0; i <= COMPUTER_PROCESSES_COUNT; ++i)
+    {
+        const struct ComputerProcess *proc = &comp->processes[i];
+        if (flag_is_set(proc->flags, ComProc_ListEnd))
+            break;
+        if (proc->func_setup == cpfl_computer_setup_dig_to_gold &&
+            !flag_is_set(proc->flags, ComProc_Unkn0001))
+        {
+            gold_enabled = true;
+            break;
+        }
+    }
+    if (!gold_enabled)
+        return 0;
+    int marked = 0;
+    for (MapSlabCoord y = 0; y < game.map_tiles_y; ++y)
+    {
+        for (MapSlabCoord x = 0; x < game.map_tiles_x; ++x)
+        {
+            if (dungeon->task_count >= MAPTASKS_COUNT)
+                return marked;
+            if (computer_count_exposed_valuable_faces(owner, x, y) == 0)
+                continue;
+            MapSubtlCoord stl_x = slab_subtile_center(x);
+            MapSubtlCoord stl_y = slab_subtile_center(y);
+            if (find_from_task_list(owner, get_subtile_number(stl_x, stl_y)) >= 0)
+                continue;
+            if (game_action(owner, GA_MarkDig, 0, stl_x, stl_y, 1, 1) > Lb_OK &&
+                find_from_task_list(owner, get_subtile_number(stl_x, stl_y)) >= 0)
+            {
+                ++marked;
+                SYNCDBG(0, "Player %d marked exposed valuable slab (%d,%d)",
+                    (int)owner, (int)x, (int)y);
+            }
+        }
+    }
+    return marked;
+}
+
 void process_computer_player2(PlayerNumber plyr_idx)
 {
     SYNCDBG(7,"Starting for player %d",(int)plyr_idx);
@@ -1547,6 +1647,9 @@ void process_computer_player2(PlayerNumber plyr_idx)
     if (comp->tasks_did <= 0) {
         return;
     }
+    // Stagger bulk mining orders between keepers. Do not skip other AI checks.
+    if ((get_gameturn() + (unsigned int)plyr_idx) % EXPOSED_GOLD_CHECK_INTERVAL == 0)
+        computer_mark_exposed_gold(comp);
     computer_check_events(comp);
     process_checks(comp);
     process_processes_and_task(comp);
@@ -1638,9 +1741,24 @@ static void retry_failed_gold_lookups(struct Computer2 *comp)
     for (int i = 0; i < GOLD_LOOKUP_COUNT; ++i)
     {
         struct GoldLookup *lookup = get_gold_lookup(i);
-        if ((lookup->flags & 0x01) && !active[i] && (lookup->player_interested[owner] & 0x02))
+        if (!(lookup->flags & 0x01) || active[i])
+            continue;
+        unsigned char interested = lookup->player_interested[owner];
+        if (!(interested & 0x03))
+            continue;
+        // A gem is an inexhaustible individual target. If its work order
+        // disappeared and no tunnelling task owns the lookup, it is no longer
+        // assigned, even when the previous task ended without the failure bit.
+        TbBool abandoned_gem = false;
+        if ((interested & 0x01) && lookup->stl_x >= 0 && lookup->stl_y >= 0 &&
+            lookup->stl_x < game.map_subtiles_x && lookup->stl_y < game.map_subtiles_y)
         {
-            // A failed task can leave both the assigned and failed bits set.
+            const struct SlabMap *slb = get_slabmap_for_subtile(lookup->stl_x, lookup->stl_y);
+            abandoned_gem = slb->kind == SlbT_GEMS &&
+                find_from_task_list(owner, get_subtile_number(lookup->stl_x, lookup->stl_y)) < 0;
+        }
+        if ((interested & 0x02) || abandoned_gem)
+        {
             lookup->player_interested[owner] &= ~0x03;
             retried = true;
         }

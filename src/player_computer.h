@@ -540,6 +540,8 @@ TbBool create_task_attack_magic(struct Computer2 *comp, const struct Thing *crea
 TbResult script_computer_dig_to_location(long plyr_idx, TbMapLocation origin, TbMapLocation destination);
 
 TbBool computer_able_to_use_power(struct Computer2 *comp, PowerKind pwkind, KeepPwrLevel power_level, long amount);
+int computer_count_exposed_valuable_faces(PlayerNumber owner, MapSlabCoord x, MapSlabCoord y);
+long computer_check_no_imps(struct Computer2 *comp, struct ComputerCheck *check);
 long computer_get_room_role_total_capacity(struct Computer2 *comp, RoomRole rrole);
 long computer_get_room_kind_free_capacity(struct Computer2 *comp, RoomKind room_kind);
 TbBool computer_finds_nearest_room_to_pos(struct Computer2 *comp, struct Room **retroom, struct Coord3d *nearpos);

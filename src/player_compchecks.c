@@ -36,6 +36,7 @@
 #include "spdigger_stack.h"
 #include "magic_powers.h"
 #include "map_blocks.h"
+#include "map_columns.h"
 #include "map_utils.h"
 #include "dungeon_data.h"
 #include "room_data.h"
@@ -368,34 +369,19 @@ static TbBool any_digger_is_digging_indestructible_valuables(struct Dungeon *dun
     return false;
 }
 
-/**
- * Returns number of diggable faces of indestructible valuables marked for digging.
- * In standard configuration, indestructible valuables are simply slabs with gems.
- * @param dungeon
- * @return
- */
-static int count_faces_of_indestructible_valuables_marked_for_dig(struct Dungeon *dungeon)
+/* Count active, revealed mining faces rather than merely the initial gem
+ * orders. Finite gold also contributes while its order and terrain exist. */
+static int count_active_mining_faces(struct Dungeon *dungeon)
 {
     int num_faces = 0;
-    SYNCDBG(18,"Starting");
     long i = -1;
-    while (1)
+    while ((i = find_next_dig_in_dungeon_task_list(dungeon, i)) >= 0)
     {
-        i = find_next_dig_in_dungeon_task_list(dungeon, i);
-        if (i < 0)
-            break;
-        struct MapTask* mtask = get_dungeon_task_list_entry(dungeon, i);
+        const struct MapTask *mtask = get_dungeon_task_list_entry(dungeon, i);
         MapSubtlCoord stl_x = stl_num_decode_x(mtask->coords);
         MapSubtlCoord stl_y = stl_num_decode_y(mtask->coords);
-        if (subtile_revealed(stl_x, stl_y, dungeon->owner))
-        {
-            struct SlabMap* slb = get_slabmap_for_subtile(stl_x, stl_y);
-            const struct SlabConfigStats* slabst = get_slab_stats(slb);
-            if (((slabst->block_flags & SlbAtFlg_Valuable) != 0) && slab_kind_is_indestructible(slb->kind))
-            {
-                num_faces += block_count_diggable_sides(subtile_slab(stl_x), subtile_slab(stl_y));
-            }
-        }
+        num_faces += computer_count_exposed_valuable_faces(dungeon->owner,
+            subtile_slab(stl_x), subtile_slab(stl_y));
     }
     return num_faces;
 }
@@ -415,7 +401,8 @@ long player_list_creature_filter_best_for_sacrifice(const struct Thing *thing, M
 
     if ((cctrl->combat_flags == 0) && (param->secondary_number || thing->creature.gold_carried == 0)) //no gold carried if no gem access
     {
-        if (creature_is_being_unconscious(thing) || creature_under_spell_effect(thing, CSAfF_Chicken))
+        if (creature_is_being_unconscious(thing) || creature_is_being_sacrificed(thing) ||
+            creature_under_spell_effect(thing, CSAfF_Chicken))
             return -1;
         if (creature_is_being_dropped(thing) || !can_thing_be_picked_up_by_player(thing, param->plyr_idx))
             return -1;
@@ -469,6 +456,33 @@ static struct Thing *find_creature_for_sacrifice(struct Computer2 *comp, ThingMo
     return thing;
 }
 
+/* Keep at most one cheap-digger sacrifice in flight, including the hand
+ * task, the drop onto the pool, and the actual sacrifice animation. */
+static TbBool cheap_digger_sacrifice_in_progress(const struct Thing *thing)
+{
+    return creature_is_being_sacrificed(thing) ||
+        (creature_is_being_dropped(thing) &&
+         subtile_has_sacrificial_on_top(thing->mappos.x.stl.num, thing->mappos.y.stl.num));
+}
+
+static TbBool computer_cheap_digger_sacrifice_pending(struct Computer2 *comp)
+{
+    ThingModel model = game.conf.rules[comp->dungeon->owner].sacrifices.cheaper_diggers_sacrifice_model;
+    if (model == 0)
+        return false;
+    int idx = comp->task_idx;
+    for (int n = 0; idx > 0 && idx < COMPUTER_TASKS_COUNT && n < COMPUTER_TASKS_COUNT; ++n)
+    {
+        const struct ComputerTask *task = &game.computer_task[idx];
+        if (flag_is_set(task->flags, ComTsk_Unkn0001) && task->ttype == CTT_MoveCreatureToPos &&
+            task->move_to_pos.target_state == CrSt_CreatureSacrifice)
+            return true;
+        idx = task->next_task;
+    }
+    return count_player_list_creatures_of_model_matching_bool_filter(comp->dungeon->owner,
+        model, cheap_digger_sacrifice_in_progress) > 0;
+}
+
 /**
  * Checks if a computer player can sacrifice imps to reduce price.
  * @param comp
@@ -490,12 +504,14 @@ long computer_check_sacrifice_for_cheap_diggers(struct Computer2 *comp, struct C
     GoldAmount lowest_price = compute_lowest_power_price(dungeon->owner, PwrK_MKDIGGER, 0);
     SYNCDBG(18, "Digger creation power price: %d, lowest: %d", power_price, lowest_price);
 
-    if ((power_price > lowest_price) && !is_task_in_progress_using_hand(comp)
-        && computer_able_to_use_power(comp, PwrK_MKDIGGER, 0, 2)) //TODO COMPUTER_PLAYER add amount of imps to afford to the checks config params
+    // Sacrifice is an investment, not a spell purchase. In particular it
+    // must not require enough spare money for two expensive imps.
+    if ((power_price > lowest_price) && !is_task_in_progress_using_hand(comp) &&
+        is_power_available(dungeon->owner, PwrK_MKDIGGER))
     {
         struct Thing* creatng = find_creature_for_sacrifice(comp, game.conf.rules[dungeon->owner].sacrifices.cheaper_diggers_sacrifice_model);
-        struct CreatureControl* cctrl = creature_control_get_from_thing(creatng);
-        if (!thing_is_invalid(creatng) && (cctrl->exp_level < 2))
+        // The filter already strongly prefers inexperienced workers.
+        if (!thing_is_invalid(creatng))
         {
             SYNCDBG(18, "Got digger to sacrifice, %s index %d owner %d",thing_model_name(creatng),(int)creatng->index,(int)creatng->owner);
             if (creature_can_do_job_for_player(creatng, dungeon->owner, Job_TEMPLE_SACRIFICE, JobChk_None))
@@ -518,53 +534,63 @@ long computer_check_sacrifice_for_cheap_diggers(struct Computer2 *comp, struct C
  * Checks if a computer player has not enough imps.
  * @param comp
  * @param check The check structure; param1 is preferred amount of imps, param2 is minimal amount,
- *     param3 is the increase in both amounts caused by face of indestructible slab marked for digging.
+ *     param3 is the increase in both amounts per exposed marked valuable face.
  */
 long computer_check_no_imps(struct Computer2 *comp, struct ComputerCheck * check)
 {
-    // TODO COMPUTER_PLAYER create a separate check for imps sacrificing diggers
-    if (computer_check_sacrifice_for_cheap_diggers(comp, check) == CTaskRet_Unk1) {
-        return CTaskRet_Unk1;
-    }
     struct Dungeon* dungeon = comp->dungeon;
     if (dungeon_invalid(dungeon) || !player_has_heart(dungeon->owner)) {
         SYNCDBG(7,"Computer players %d dungeon in invalid or has no heart",(int)dungeon->owner);
         return CTaskRet_Unk4;
     }
-    if (!creature_count_below_map_limit(0))
-    {
-        SYNCDBG(7, "Computer player %d can't create imps due to map limit", (int)dungeon->owner);
-        return CTaskRet_Unk4;
-    }
+    enum { AI_DIGGER_CAP = 96 };
     long controlled_diggers = dungeon->num_active_diggers - count_player_diggers_not_counting_to_total(dungeon->owner);
-    int preferred_imps;
-    int minimal_imps;
-    // Compute additional imps from gem faces
-    preferred_imps = minimal_imps = check->tertiary_parameter * count_faces_of_indestructible_valuables_marked_for_dig(dungeon);
-    // The additional imps can double the limits, but no more
-    if (preferred_imps > check->primary_parameter)
-        preferred_imps = check->primary_parameter;
-    if (minimal_imps > check->secondary_parameter)
-        minimal_imps = check->secondary_parameter;
-    // Add the base limits
-    preferred_imps += check->primary_parameter;
-    minimal_imps += check->secondary_parameter;
-    SYNCDBG(8,"Starting for player %d, digger amounts minimal=%d preferred=%d controlled=%d",(int)dungeon->owner,(int)minimal_imps,(int)preferred_imps,(int)controlled_diggers);
-    if (controlled_diggers >= preferred_imps) {
+    int faces = count_active_mining_faces(dungeon);
+    int64_t extra = (check->tertiary_parameter > 0) ? (int64_t)check->tertiary_parameter * faces : 0;
+    int64_t preferred = (int64_t)check->primary_parameter + extra;
+    int64_t minimal = (int64_t)check->secondary_parameter + extra;
+    int preferred_imps = preferred > AI_DIGGER_CAP ? AI_DIGGER_CAP : (preferred < 0 ? 0 : (int)preferred);
+    int minimal_imps = minimal > preferred_imps ? preferred_imps : (minimal < 0 ? 0 : (int)minimal);
+    GoldAmount price = compute_power_price(dungeon->owner, PwrK_MKDIGGER, 0);
+    GoldAmount lowest_price = compute_lowest_power_price(dungeon->owner, PwrK_MKDIGGER, 0);
+
+    // Preserve the base minimum workforce while accumulating permanent temple
+    // discounts. In a cash emergency, allow further reductions only if a
+    // minimum-price replacement is affordable, never sacrifice the last imp.
+    int sacrifice_floor = check->secondary_parameter;
+    if (sacrifice_floor >= preferred_imps)
+        sacrifice_floor = preferred_imps - 1;
+    if (sacrifice_floor < 1)
+        sacrifice_floor = 1;
+    if (dungeon->total_money_owned < price && dungeon->total_money_owned >= lowest_price)
+        sacrifice_floor = 1;
+    if (computer_cheap_digger_sacrifice_pending(comp))
         return CTaskRet_Unk4;
-    }
+    if (controlled_diggers > sacrifice_floor && price > lowest_price &&
+        computer_check_sacrifice_for_cheap_diggers(comp, check) == CTaskRet_Unk1)
+        return CTaskRet_Unk1;
+
+    SYNCDBG(8,"Player %d mining faces=%d; diggers minimal=%d preferred=%d controlled=%d",
+        (int)dungeon->owner, faces, minimal_imps, preferred_imps, (int)controlled_diggers);
+    // The absolute cap also includes workers currently outside AI control.
+    // Sacrifice remains possible at the cap and at the global creature limit.
+    if (dungeon->num_active_diggers >= AI_DIGGER_CAP || controlled_diggers >= preferred_imps)
+        return CTaskRet_Unk4;
+    if (!creature_count_below_map_limit(0))
+        return CTaskRet_Unk4;
     TbBool able_to_use_power;
-    if (controlled_diggers < minimal_imps/2) {
-        // We have less than half of the minimal imps amount; build one no matter what, ignoring money projections
-        able_to_use_power = (is_power_available(dungeon->owner, PwrK_MKDIGGER) && (dungeon->total_money_owned >= compute_power_price(dungeon->owner, PwrK_MKDIGGER, 0)));
-    } else
-    if (controlled_diggers < minimal_imps) {
-        // We have less than minimal imps; build one if only there are money
-        able_to_use_power = computer_able_to_use_power(comp, PwrK_MKDIGGER, 0, 1);
-    } else {
-        // We have less than preferred amount, but higher than minimal; allow building if we've got spare money
-        able_to_use_power = computer_able_to_use_power(comp, PwrK_MKDIGGER, 0, 3 + (controlled_diggers - minimal_imps)/4);
+    if (extra > 0 || controlled_diggers < minimal_imps/2 ||
+        (dungeon->cheaper_diggers > 0 && price == lowest_price))
+    {
+        // Actual cast price, not projected payroll, controls mining investment
+        // and replacement of a sacrificed worker at the discounted price.
+        able_to_use_power = is_power_available(dungeon->owner, PwrK_MKDIGGER) &&
+            dungeon->total_money_owned >= price;
     }
+    else if (controlled_diggers < minimal_imps)
+        able_to_use_power = computer_able_to_use_power(comp, PwrK_MKDIGGER, 0, 1);
+    else
+        able_to_use_power = computer_able_to_use_power(comp, PwrK_MKDIGGER, 0, 3 + (controlled_diggers - minimal_imps)/4);
     if (able_to_use_power)
     {
         struct Thing* heartng = get_player_soul_container(dungeon->owner);
@@ -1494,7 +1520,9 @@ long computer_check_prison_tendency(struct Computer2* comp, struct ComputerCheck
 
     int status = check->primary_parameter;
     int min_capacity = check->secondary_parameter;
-    int max_units = check->tertiary_parameter;
+    // Upgrade the vanilla default even in existing saves (serialized checks).
+    // Leave deliberately different map-script thresholds and modes intact.
+    int max_units = (check->tertiary_parameter == 50) ? 400 : check->tertiary_parameter;
 
     if (status == 0)
     {

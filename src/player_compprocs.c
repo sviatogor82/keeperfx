@@ -913,12 +913,8 @@ long computer_check_dig_to_gold(struct Computer2 *comp, struct ComputerProcess *
         SYNCDBG(8,"Computer player model %d won't dig for gold - no treasure room.",(int)comp->model);
         return CProcRet_Wait;
     }
-    // And we're lacking money
-    if (get_computer_money_less_cost(comp) >= (GoldAmount)cproc->process_configuration_value_2)
-    {
-        SYNCDBG(8,"Computer player model %d won't dig for gold - has over %d gold.",(int)comp->model,(int)cproc->process_configuration_value_2);
-        return CProcRet_Wait;
-    }
+    // Mining is productive work, not an emergency response to low cash.
+    // Keep route feasibility, treasury and active tunnel checks, not a balance threshold.
     // And we're not already digging for gold
     if (is_task_in_progress(comp, CTT_DigToGold)) {
         SYNCDBG(8,"Computer player model %d is already digging for gold.",(int)comp->model);
