@@ -2769,8 +2769,18 @@ static TbBool attack_astar_plan(struct Computer2 *comp, struct ComputerTask *cta
             if (slabmap_owner(slb)!=enemy) continue;
             if (!attack_route_owned_land(enemy,slab_subtile_center(nx),slab_subtile_center(ny)) && !slab_kind_is_door(slb->kind)) continue;
             v->goal=1;
-            if (x<s.minx) s.minx=x; if (x>s.maxx) s.maxx=x;
-            if (y<s.miny) s.miny=y; if (y>s.maxy) s.maxy=y;
+            if (x < s.minx) {
+                s.minx = x;
+            }
+            if (x > s.maxx) {
+                s.maxx = x;
+            }
+            if (y < s.miny) {
+                s.miny = y;
+            }
+            if (y > s.maxy) {
+                s.maxy = y;
+            }
             break;
         }
     }
