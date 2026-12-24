@@ -127,6 +127,7 @@ enum GameActionTypes {
 enum ToolDigFlags {
     ToolDig_BasicOnly = 0x00, /**< Allows digging through basic earth slabs (default: always applies). */
     ToolDig_AllowValuable = 0x01, /**< Allows digging through valuable slabs. */
+    ToolDig_AttackRoute = 0x04, /**< Require claimed land and bridges for strategic routes. */
     ToolDig_AllowLiquidWBridge = 0x02, /**< Allows bridging over liquid (bridges must be available to the player for this to have an effect). */
 };
 
@@ -342,6 +343,8 @@ struct ComputerTask {
     struct {
         struct Coord3d target_pos;
         long repeat_num;
+        unsigned char offensive_min_ratio; /* zero for legacy tasks */
+        PlayerNumber offensive_enemy;
     } magic_cta;
     struct {
         KeepPwrLevel power_level;
@@ -524,7 +527,7 @@ const char *computer_task_code_name(int ctask_type);
 TbBool create_task_move_creatures_to_defend(struct Computer2 *comp, struct Coord3d *pos, long creatrs_num, unsigned long evflags);
 TbBool create_task_move_creatures_to_room(struct Computer2 *comp, int room_idx, long creatrs_num);
 TbBool create_task_magic_battle_call_to_arms(struct Computer2 *comp, struct Coord3d *pos, long par2, long creatrs_num);
-TbBool create_task_magic_support_call_to_arms(struct Computer2 *comp, struct Coord3d *pos, long cta_duration, long repeat_num);
+TbBool create_task_magic_support_call_to_arms(struct Computer2 *comp, struct Coord3d *pos, long cta_duration, long repeat_num, PlayerNumber enemy, int min_ratio);
 TbBool create_task_pickup_for_attack(struct Computer2 *comp, struct Coord3d *pos, long creatrs_num);
 TbBool create_task_sell_traps_and_doors(struct Computer2 *comp, long num_to_sell, GoldAmount gold_up_to, TbBool allow_deployed);
 TbBool create_task_move_gold_to_treasury(struct Computer2 *comp, long num_to_move, long gold_up_to);
@@ -567,6 +570,10 @@ long count_diggers_in_dungeon(const struct Dungeon *dungeon);
 long check_call_to_arms(struct Computer2 *comp);
 long count_creatures_for_defend_pickup(struct Computer2 *comp);
 long count_creatures_for_pickup(struct Computer2 *comp, struct Coord3d *pos, struct Room *room, long a4);
+TbBool computer_attack_numbers_ok(const struct Computer2 *comp, PlayerNumber enemy, int minimum_percent, TbBool strict);
+TbBool computer_attack_free_ok(struct Computer2 *comp, int percent);
+TbBool computer_planned_attack_ready(struct Computer2 *comp, const struct ComputerProcess *cproc, PlayerNumber enemy);
+void computer_retry_attack_route(struct Computer2 *comp, PlayerNumber enemy, const struct Coord3d *dest);
 unsigned long count_creatures_availiable_for_fight(struct Computer2 *comp, struct Coord3d *pos);
 
 long setup_computer_attack(struct Computer2 *comp, struct ComputerProcess *cproc, struct Coord3d *pos, long victim_plyr_idx);

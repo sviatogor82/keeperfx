@@ -38,6 +38,7 @@
 #include "gui_soundmsgs.h"
 #include "dungeon_data.h"
 #include "game_legacy.h"
+#include "room_entrance.h"
 #include "post_inc.h"
 
 #ifdef __cplusplus
@@ -945,62 +946,121 @@ long computer_check_sight_of_evil(struct Computer2 *comp, struct ComputerProcess
     return CProcRet_Fail;
 }
 
+TbBool computer_attack_numbers_ok(const struct Computer2 *comp, PlayerNumber enemy, int minimum_percent, TbBool strict)
+{
+    if (!players_are_enemies(comp->dungeon->owner, enemy)) return false;
+    const struct Dungeon *other = get_players_num_dungeon(enemy);
+    if (dungeon_invalid(other) || comp->dungeon->num_active_creatrs == 0) return false;
+    const int64_t own = 100LL * comp->dungeon->num_active_creatrs;
+    const int64_t required = (int64_t)minimum_percent * other->num_active_creatrs;
+    return strict ? own > required : own >= required;
+}
+
+TbBool computer_attack_free_ok(struct Computer2 *comp, int percent)
+{
+    const unsigned long free = count_creatures_availiable_for_fight(comp, NULL);
+    return free > 0 && 100LL * free >= (int64_t)percent * comp->dungeon->num_active_creatrs;
+}
+
+static TbBool planned_attack_recruitment_ready(struct Computer2 *comp, const struct ComputerProcess *cproc)
+{
+    const int64_t own = comp->dungeon->num_active_creatrs;
+    if (own <= 0) return false;
+    const int64_t remaining = computer_current_portal_recruits(comp->dungeon);
+    if (cproc->func_check == cpfl_computer_check_safe_attack)
+        return 100 * own >= 80 * (own + remaining);
+    return remaining == 0;
+}
+
+TbBool computer_planned_attack_ready(struct Computer2 *comp, const struct ComputerProcess *cproc, PlayerNumber enemy)
+{
+    const TbBool safe = cproc->func_check == cpfl_computer_check_safe_attack;
+    return computer_attack_numbers_ok(comp, enemy, safe ? 125 : 50, safe) &&
+        computer_attack_free_ok(comp, safe ? 25 : 50);
+}
+
+/* Negative parameter_5 is a route-failure marker; ordinary completion uses
+ * this existing field for the task index. parameter_2 is the retry epoch.
+ * Both attack processes share the cooldown, not Quick Attack or defense. */
+void computer_retry_attack_route(struct Computer2 *comp, PlayerNumber enemy, const struct Coord3d *dest)
+{
+    long marker = -1;
+    if (enemy >= 0 && enemy < PLAYERS_COUNT)
+        for (int i = 0; i < COMPUTER_SPARK_POSITIONS_COUNT; ++i)
+        {
+            const struct Coord3d *pos = &comp->opponent_relations[enemy].pos_A[i];
+            if (pos->x.stl.num == dest->x.stl.num && pos->y.stl.num == dest->y.stl.num)
+            {
+                marker = -2 - (enemy * COMPUTER_SPARK_POSITIONS_COUNT + i);
+                break;
+            }
+        }
+    for (int i = 0; i < COMPUTER_PROCESSES_COUNT; ++i)
+    {
+        struct ComputerProcess *p = &comp->processes[i];
+        if (flag_is_set(p->flags, ComProc_ListEnd)) break;
+        if (p->func_check == cpfl_computer_check_attack1 || p->func_check == cpfl_computer_check_safe_attack)
+        {
+            suspend_process(comp, p);
+            p->process_parameter_5 = marker;
+        }
+    }
+}
+
 TbBool hate_filter_any_enemy_no_matter_how_strong(const struct Computer2 *comp, const struct ComputerProcess *cproc, const struct THate *hate)
 {
-    if (!players_are_enemies(comp->dungeon->owner, hate->plyr_idx))
-        return false;
-    return true;
+    return computer_attack_numbers_ok(comp, hate->plyr_idx, 50, false);
 }
 
 TbBool hate_filter_enemy_with_not_many_creatures(const struct Computer2 *comp, const struct ComputerProcess *cproc, const struct THate *hate)
 {
-    struct Dungeon* dungeon = comp->dungeon;
-    if (!players_are_enemies(dungeon->owner, hate->plyr_idx))
-        return false;
-    struct Dungeon* enmdngn = get_players_num_dungeon(hate->plyr_idx);
-    return (enmdngn->num_active_creatrs * cproc->process_configuration_value_2 / 100 + enmdngn->num_active_creatrs < dungeon->num_active_creatrs);
+    return computer_attack_numbers_ok(comp, hate->plyr_idx, 125, true);
 }
 
 long computer_check_attack_with_filter(struct Computer2 *comp, struct ComputerProcess *cproc, Comp_HateTest_Func hate_filter)
 {
-    struct Dungeon* dungeon = comp->dungeon;
-    SYNCDBG(8,"Starting for player %d",(int)dungeon->owner);
-    int max_crtrs = dungeon->max_creatures_attracted;
-    if (max_crtrs <= 0) {
-        suspend_process(comp, cproc);
-        return CProcRet_Wait;
-    }
-    if (100 * dungeon->num_active_creatrs / max_crtrs < cproc->process_configuration_value_4) {
-        SYNCDBG(7,"Not enough active creatures to fight, suspending");
-        suspend_process(comp, cproc);
-        return CProcRet_Wait;
-    }
-    if (is_there_an_attack_task(comp)) {
-        SYNCDBG(7,"Attack task already exists, suspending");
-        suspend_process(comp, cproc);
-        return CProcRet_Wait;
-    }
-    if (cproc->process_configuration_value_2 * count_creatures_availiable_for_fight(comp, 0) / 100 < cproc->process_configuration_value_3) {
-        SYNCDBG(7,"Not enough available creatures to fight, suspending");
+    const TbBool safe = cproc->func_check == cpfl_computer_check_safe_attack;
+    if (is_there_an_attack_task(comp) || !planned_attack_recruitment_ready(comp, cproc) ||
+        !computer_attack_free_ok(comp, safe ? 25 : 50))
+    {
         suspend_process(comp, cproc);
         return CProcRet_Wait;
     }
     struct THate hates[PLAYERS_COUNT];
     get_opponent(comp, hates);
-    // note that 'i' is not player index, player index is inside THate struct
+    // Preserve target memory. On retry, cycle through alternate known positions
+    // for the previously failed enemy instead of repeatedly using the same one.
+    if (cproc->process_parameter_5 <= -2)
+    {
+        long code = -2 - cproc->process_parameter_5;
+        if (code < PLAYERS_COUNT * COMPUTER_SPARK_POSITIONS_COUNT)
+        {
+            PlayerNumber enemy = code / COMPUTER_SPARK_POSITIONS_COUNT;
+            int last = code % COMPUTER_SPARK_POSITIONS_COUNT;
+            struct OpponentRelation *rel = &comp->opponent_relations[enemy];
+            for (int i = 0; i < PLAYERS_COUNT; ++i)
+                if (hates[i].plyr_idx == enemy)
+                    for (int k = 1; k < COMPUTER_SPARK_POSITIONS_COUNT; ++k)
+                    {
+                        struct Coord3d *pos = &rel->pos_A[(last + k) % COMPUTER_SPARK_POSITIONS_COUNT];
+                        if (pos->x.val <= 0 || pos->y.val <= 0 ||
+                            search_spiral(pos, enemy, 25, xy_walkable) == 25 ||
+                            (pos->x.stl.num == rel->pos_A[last].x.stl.num && pos->y.stl.num == rel->pos_A[last].y.stl.num))
+                            continue;
+                        hates[i].pos_near = pos;
+                        break;
+                    }
+        }
+    }
     for (long i = 0; i < PLAYERS_COUNT; i++)
     {
-        struct THate* hate = &hates[i];
-        if (hate->pos_near != NULL)
+        struct THate *hate = &hates[i];
+        if (hate->pos_near != NULL && hate_filter(comp, cproc, hate) &&
+            setup_computer_attack(comp, cproc, hate->pos_near, hate->plyr_idx) == 1)
         {
-            if (hate_filter(comp, cproc, hate))
-            {
-                if (setup_computer_attack(comp, cproc, hate->pos_near, hate->plyr_idx) == 1) {
-                    SYNCLOG("Player %d decided to attack player %d",(int)dungeon->owner,(int)hate->plyr_idx);
-                    hate->pos_near->x.val = 0;
-                    return CProcRet_Continue;
-                }
-            }
+            cproc->process_parameter_5 = 0;
+            SYNCLOG("Player %d decided to attack player %d",(int)comp->dungeon->owner,(int)hate->plyr_idx);
+            return CProcRet_Continue;
         }
     }
     suspend_process(comp, cproc);
@@ -1169,33 +1229,30 @@ long computer_completed_task(struct Computer2 *comp, struct ComputerProcess *cpr
 
 long computer_completed_attack1(struct Computer2 *comp, struct ComputerProcess *cproc)
 {
-    struct Dungeon* dungeon = comp->dungeon;
-    int creatrs_num = cproc->process_configuration_value_2 * dungeon->num_active_creatrs / 100;
-    comp->task_state = CTaskSt_Select;
-    struct ComputerTask* ctask = get_computer_task(cproc->process_parameter_5);
-    struct Coord3d* pos = &ctask->dig.pos_begin;
-    if (xy_walkable(pos->x.stl.num, pos->y.stl.num, dungeon->owner))
+    struct Dungeon *dungeon = comp->dungeon;
+    if (comp->ongoing_process == computer_process_index(comp, cproc)) comp->task_state = CTaskSt_Select;
+    struct ComputerTask *ctask = get_computer_task(cproc->process_parameter_5);
+    if (computer_task_invalid(ctask)) return CProcRet_Wait;
+    const PlayerNumber enemy = ctask->dig_somewhere.target_plyr_idx;
+    if (!computer_planned_attack_ready(comp, cproc, enemy)) return CProcRet_Wait;
+    const int share = cproc->func_check == cpfl_computer_check_safe_attack ? 25 : 80;
+    const long number = min(max(1, share * dungeon->num_active_creatrs / 100),
+        (long)count_creatures_availiable_for_fight(comp, NULL));
+    struct Coord3d *pos = &ctask->dig.pos_begin;
+    if (!xy_walkable(pos->x.stl.num, pos->y.stl.num, dungeon->owner) || number <= 0)
+        return CProcRet_Wait;
+    if (computer_able_to_use_power(comp, PwrK_HAND, 1, 1) && create_task_pickup_for_attack(comp, pos, number))
     {
-        if (!create_task_pickup_for_attack(comp, pos, creatrs_num))
-        {
-            return CProcRet_Wait;
-        }
         output_message(SMsg_EnemyHarassments + SOUND_RANDOM(8), MESSAGE_DURATION_KEEPR_TAUNT);
         return CProcRet_Continue;
-    } else
-    if (cproc->process_configuration_value_3 <= creatrs_num)
-    {
-        if (computer_able_to_use_power(comp, PwrK_CALL2ARMS, 5, 2) && check_call_to_arms(comp))
-        {
-            if (!create_task_magic_support_call_to_arms(comp, pos, 2500, creatrs_num))
-            {
-                return CProcRet_Wait;
-            }
-            output_message(SMsg_EnemyHarassments + SOUND_RANDOM(8), MESSAGE_DURATION_KEEPR_TAUNT);
-            return CProcRet_Continue;
-        }
     }
-    return CProcRet_Wait;
+    if (!computer_able_to_use_power(comp, PwrK_CALL2ARMS, 5, 2) || !check_call_to_arms(comp))
+        return CProcRet_Wait;
+    const int ratio = cproc->func_check == cpfl_computer_check_safe_attack ? 125 : 50;
+    if (!create_task_magic_support_call_to_arms(comp, &ctask->dig_somewhere.endpos, 2500, number, enemy, ratio))
+        return CProcRet_Wait;
+    output_message(SMsg_EnemyHarassments + SOUND_RANDOM(8), MESSAGE_DURATION_KEEPR_TAUNT);
+    return CProcRet_Continue;
 }
 
 long computer_completed_build_a_room(struct Computer2 *comp, struct ComputerProcess *cproc)
@@ -1298,6 +1355,12 @@ struct ComputerProcess * find_best_process(struct Computer2 *comp)
             break;
         if (any_flag_is_set(cproc->flags, (ComProc_Unkn0020|ComProc_Unkn0010|ComProc_Unkn0008|ComProc_Unkn0004|ComProc_Unkn0001)))
             continue;
+        if ((cproc->func_check == cpfl_computer_check_attack1 || cproc->func_check == cpfl_computer_check_safe_attack) &&
+            cproc->process_parameter_5 < 0)
+        {
+            if ((GameTurnDelta)(get_gameturn() - cproc->process_parameter_2) < 300 * max(1, turns_per_second))
+                continue;
+        }
         if (cproc->last_run_turn > 0)
         {
             GameTurnDelta prior = (GameTurnDelta)get_gameturn() - (GameTurnDelta)cproc->last_run_turn;

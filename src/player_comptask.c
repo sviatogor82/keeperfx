@@ -1783,7 +1783,8 @@ struct ComputerTask * able_to_build_room(struct Computer2 *comp, struct Coord3d 
     return ctask;
 }
 
-short get_hug_side(struct ComputerDig * cdig, MapSubtlCoord stl1_x, MapSubtlCoord stl1_y, MapSubtlCoord stl2_x, MapSubtlCoord stl2_y, unsigned short direction, PlayerNumber plyr_idx)
+short get_hug_side(struct ComputerDig * cdig, MapSubtlCoord stl1_x, MapSubtlCoord stl1_y, MapSubtlCoord stl2_x, MapSubtlCoord stl2_y, unsigned short direction, PlayerNumber plyr_idx,
+    TbBool (*blocked)(MapSubtlCoord, MapSubtlCoord, PlayerNumber))
 {
     SYNCDBG(4,"Starting");
     MapSubtlCoord stl_b_x;
@@ -1791,7 +1792,7 @@ short get_hug_side(struct ComputerDig * cdig, MapSubtlCoord stl1_x, MapSubtlCoor
     MapSubtlCoord stl_a_x;
     MapSubtlCoord stl_a_y;
     int i;
-    i = get_hug_side_options(stl1_x, stl1_y, stl2_x, stl2_y, direction, plyr_idx, &stl_a_x, &stl_a_y, &stl_b_x, &stl_b_y);
+    i = get_hug_side_options(stl1_x, stl1_y, stl2_x, stl2_y, direction, plyr_idx, &stl_a_x, &stl_a_y, &stl_b_x, &stl_b_y, blocked);
     if ((i == 0) || (i == 1)) {
         return i;
     }
@@ -1811,6 +1812,126 @@ short get_hug_side(struct ComputerDig * cdig, MapSubtlCoord stl1_x, MapSubtlCoor
     return ((stl2_x+stl2_y)>>1)%2;
 }
 
+/* A battle route is more than navigation by a creature: each frontier slab
+ * must be claimed, dry/bridged and actually usable. Keep the existing straight
+ * and wallhug route selection; this helper handles the selected slab. */
+static TbBool attack_route_owned_land(PlayerNumber owner, MapSubtlCoord x, MapSubtlCoord y)
+{
+    if (!subtile_has_slab(x, y)) return false;
+    const struct SlabMap *slb = get_slabmap_for_subtile(x, y);
+    return !slab_kind_is_liquid(slb->kind) && xy_walkable(x, y, owner);
+}
+
+/* Only strategic routes use this passability predicate. It is planning,
+ * not movement: a bridge or wall spell may be needed on the chosen tile. */
+static TbBool attack_route_hug_blocked(MapSubtlCoord x, MapSubtlCoord y, PlayerNumber owner)
+{
+    if (!subtile_has_slab(x, y)) return true;
+    const struct SlabMap *slb = get_slabmap_for_subtile(x, y);
+    const struct SlabConfigStats *stats = get_slab_stats(slb);
+    struct Computer2 *comp = get_computer_player(owner);
+    if (computer_player_invalid(comp)) return true;
+    if (slab_kind_is_liquid(slb->kind))
+        return computer_check_room_of_role_available(comp,
+            slb->kind == SlbT_WATER ? RoRoF_PassWater : RoRoF_PassLava) != IAvail_Now;
+    if (slab_kind_is_indestructible(slb->kind) || flag_is_set(stats->block_flags, SlbAtFlg_Valuable)) return true;
+    if (attack_route_owned_land(owner, x, y)) return false;
+    const PlayerNumber land_owner = slabmap_owner(slb);
+    if (land_owner != owner && land_owner != game.neutral_player_num && !players_are_enemies(owner, land_owner))
+        return true;
+    if (stats->category == SlbAtCtg_FortifiedWall && land_owner != owner)
+        return !players_are_enemies(owner, land_owner) || !computer_able_to_use_power(comp, PwrK_DESTRWALLS, 3, 1);
+    if (stats->is_diggable && (!flag_is_set(stats->block_flags, SlbAtFlg_Filled) || land_owner == owner))
+        return false;
+    return flag_is_set(stats->block_flags, SlbAtFlg_Blocking);
+}
+
+static void attack_route_set_next(struct ComputerDig *cdig, MapSubtlCoord x, MapSubtlCoord y)
+{
+    if (cdig->pos_next.x.val > 0 && (cdig->pos_next.x.stl.num != x || cdig->pos_next.y.stl.num != y))
+        cdig->direction_around = small_around_index_towards_destination(cdig->pos_next.x.stl.num, cdig->pos_next.y.stl.num, x, y);
+    cdig->pos_next.x.val = subtile_coord_center(x);
+    cdig->pos_next.y.val = subtile_coord_center(y);
+}
+
+static TbBool attack_route_try_wall(struct Computer2 *comp, MapSubtlCoord x, MapSubtlCoord y)
+{
+    if (!subtile_has_slab(x, y)) return false;
+    const struct SlabMap *slb = get_slabmap_for_subtile(x, y);
+    if (get_slab_stats(slb)->category != SlbAtCtg_FortifiedWall ||
+        !players_are_enemies(comp->dungeon->owner, slabmap_owner(slb)) ||
+        slab_kind_is_indestructible(slb->kind) || comp->tasks_did <= 0 ||
+        !computer_able_to_use_power(comp, PwrK_DESTRWALLS, 3, 1))
+        return false;
+    if (magic_use_available_power_on_subtile(comp->dungeon->owner, PwrK_DESTRWALLS, 3,
+            x, y, PwCast_Unrevealed, PwMod_Default) <= Lb_OK)
+        return false;
+    --comp->tasks_did;
+    return true;
+}
+
+/* Process a chosen tile before the generic dig tool can skip it. The tool
+ * returns false for solid obstacles which the original wallhug must bypass. */
+static TbBool attack_route_tile(struct Computer2 *comp, struct ComputerDig *cdig,
+    MapSubtlCoord x, MapSubtlCoord y, TbBool simulation, ToolDigResult *result)
+{
+    if (!subtile_has_slab(x, y)) return false;
+    PlayerNumber owner = comp->dungeon->owner;
+    const struct SlabMap *slb = get_slabmap_for_subtile(x, y);
+    const struct SlabConfigStats *stats = get_slab_stats(slb);
+    if (slab_kind_is_liquid(slb->kind))
+    {
+        RoomRole role = slb->kind == SlbT_WATER ? RoRoF_PassWater : RoRoF_PassLava;
+        if (computer_check_room_of_role_available(comp, role) != IAvail_Now)
+            return false;
+        attack_route_set_next(cdig, x, y);
+        *result = TDR_BuildBridgeOnSlab;
+        return true;
+    }
+    if (stats->category == SlbAtCtg_FortifiedWall && slabmap_owner(slb) != owner)
+    {
+        if (!simulation && attack_route_try_wall(comp, x, y))
+        {
+            // No bridge state: next call handles the now changed slab.
+            *result = TDR_DigSlab;
+            return true;
+        }
+        return false;
+    }
+    if (slab_kind_is_indestructible(slb->kind) || slb->kind == SlbT_GEMS ||
+        flag_is_set(stats->block_flags, SlbAtFlg_Valuable)) return false;
+    // We have reached an enemy's traversable territory. Keep the last
+    // OWNED frontier instead of waiting for conquest of the enemy room.
+    if (players_are_enemies(owner, slabmap_owner(slb)) &&
+        attack_route_owned_land(slabmap_owner(slb), x, y))
+    {
+        *result = TDR_ReachedDestination;
+        return true;
+    }
+    if (slabmap_owner(slb) != owner && slabmap_owner(slb) != game.neutral_player_num)
+        return false; // do not try to claim allied land or an unrelated enemy room
+    if (!attack_route_owned_land(owner, x, y))
+    {
+        if (stats->is_diggable && (!flag_is_set(stats->block_flags, SlbAtFlg_Filled) || slabmap_owner(slb) == owner))
+        {
+            if (!simulation && find_from_task_list(owner, get_subtile_number(x, y)) < 0 &&
+                try_game_action(comp, owner, GA_MarkDig, 0, x, y, 1, 1) <= Lb_OK)
+            {
+                *result = TDR_ToolDigError;
+                return true;
+            }
+        }
+        else if (flag_is_set(stats->block_flags, SlbAtFlg_Blocking)) return false;
+        // Neutral or enemy open ground: the normal imp jobs claim it. Do not
+        // skip the tile or declare completion before it is actually owned.
+    }
+    else return false;
+    attack_route_set_next(cdig, x, y);
+    cdig->pos_begin = cdig->pos_next;
+    *result = TDR_DigSlab;
+    return true;
+}
+
 ToolDigResult tool_dig_to_pos2_skip_slabs_which_dont_need_digging_f(const struct Computer2 * comp, struct ComputerDig * cdig, DigFlags digflags,
     MapSubtlCoord *nextstl_x, MapSubtlCoord *nextstl_y, const char *func_name)
 {
@@ -1826,6 +1947,8 @@ ToolDigResult tool_dig_to_pos2_skip_slabs_which_dont_need_digging_f(const struct
         nextslb_x = subtile_slab(*nextstl_x);
         nextslb_y = subtile_slab(*nextstl_y);
         slb = get_slabmap_block(nextslb_x, nextslb_y);
+        if ((digflags & ToolDig_AttackRoute) && !attack_route_owned_land(dungeon->owner, *nextstl_x, *nextstl_y))
+            break;
         if (slab_good_for_computer_dig_path(slb) && (slb->kind != SlbT_WATER))
         {
             SubtlCodedCoords stl_num;
@@ -1987,6 +2110,8 @@ ToolDigResult tool_dig_to_pos2_f(struct Computer2 * comp, struct ComputerDig * c
     SubtlCodedCoords stl_num;
     SYNCDBG(14,"%s: Starting",func_name);
     dungeon = comp->dungeon;
+    TbBool (*blocked)(MapSubtlCoord, MapSubtlCoord, PlayerNumber) =
+        (digflags & ToolDig_AttackRoute) ? attack_route_hug_blocked : is_valid_hug_subtile;
     // Limit amount of calls
     cdig->calls_count++;
     if (cdig->calls_count >= COMPUTER_TOOL_DIG_LIMIT) {
@@ -2009,6 +2134,9 @@ ToolDigResult tool_dig_to_pos2_f(struct Computer2 * comp, struct ComputerDig * c
             return dig_result;
         }
         // Being here means we didn't reached the destination - we must do some kind of action
+        if ((digflags & ToolDig_AttackRoute) &&
+            attack_route_tile(comp, cdig, gldstl_x, gldstl_y, simulation, &dig_result))
+            return dig_result;
         struct SlabMap* action_slb = get_slabmap_block(subtile_slab(gldstl_x), subtile_slab(gldstl_y));
         if ( (action_slb->kind == SlbT_WATER &&  computer_check_room_of_role_available(comp, RoRoF_PassWater) == IAvail_Now)||
              (action_slb->kind == SlbT_LAVA  &&  computer_check_room_of_role_available(comp, RoRoF_PassLava)  == IAvail_Now))
@@ -2020,7 +2148,8 @@ ToolDigResult tool_dig_to_pos2_f(struct Computer2 * comp, struct ComputerDig * c
             return TDR_BuildBridgeOnSlab;
         }
 
-        dig_result = tool_dig_to_pos2_do_action_on_slab_which_needs_it_f(comp, cdig, simulation, digflags, &gldstl_x, &gldstl_y, func_name);
+        dig_result = (digflags & ToolDig_AttackRoute) ? TDR_DigSlab :
+            tool_dig_to_pos2_do_action_on_slab_which_needs_it_f(comp, cdig, simulation, digflags, &gldstl_x, &gldstl_y, func_name);
         if (dig_result < TDR_DigSlab) {
             return dig_result;
         }
@@ -2033,7 +2162,7 @@ ToolDigResult tool_dig_to_pos2_f(struct Computer2 * comp, struct ComputerDig * c
             cdig->distance = get_2d_distance(&cdig->pos_next, &cdig->pos_dest);
             // In case we're finishing the easy road, prepare vars for long distance digging
             cdig->hug_side = get_hug_side(cdig, cdig->pos_next.x.stl.num, cdig->pos_next.y.stl.num,
-                cdig->pos_dest.x.stl.num, cdig->pos_dest.y.stl.num, around_index, dungeon->owner);
+                cdig->pos_dest.x.stl.num, cdig->pos_dest.y.stl.num, around_index, dungeon->owner, blocked);
             cdig->direction_around = (around_index + (cdig->hug_side < 1 ? 3 : 1)) & 3;
             SYNCDBG(5,"%s: Going through slab (%d,%d)",func_name,(int)subtile_slab(gldstl_x),(int)subtile_slab(gldstl_y));
             return TDR_DigSlab;
@@ -2064,10 +2193,10 @@ ToolDigResult tool_dig_to_pos2_f(struct Computer2 * comp, struct ComputerDig * c
         cdig->last_backwards_step_stl_y = gldstl_y;
         cdig->distance = get_2d_distance(&cdig->pos_next, &cdig->pos_dest);
         cdig->hug_side = get_hug_side(cdig, cdig->pos_next.x.stl.num, cdig->pos_next.y.stl.num,
-                           cdig->pos_dest.x.stl.num, cdig->pos_dest.y.stl.num, around_index, dungeon->owner);
+                           cdig->pos_dest.x.stl.num, cdig->pos_dest.y.stl.num, around_index, dungeon->owner, blocked);
         cdig->direction_around = (around_index + (cdig->hug_side < 1 ? 3 : 1)) & 3;
         stl_num = dig_to_position(dungeon->owner, cdig->pos_next.x.stl.num, cdig->pos_next.y.stl.num,
-            cdig->direction_around, cdig->hug_side);
+            cdig->direction_around, cdig->hug_side, blocked);
         if (stl_num == -1) {
             SYNCDBG(5,"%s: Player %d short digging to subtile (%d,%d) preparations failed",func_name,(int)dungeon->owner,(int)cdig->pos_next.x.stl.num,(int)cdig->pos_next.y.stl.num);
             return TDR_ToolDigError;
@@ -2077,8 +2206,8 @@ ToolDigResult tool_dig_to_pos2_f(struct Computer2 * comp, struct ComputerDig * c
         digslb_x = subtile_slab(digstl_x);
         digslb_y = subtile_slab(digstl_y);
         action_slb = get_slabmap_block(digslb_x, digslb_y);
-        if (((action_slb->kind == SlbT_WATER &&  computer_check_room_of_role_available(comp, RoRoF_PassWater) == IAvail_Now)||
-             (action_slb->kind == SlbT_LAVA  &&  computer_check_room_of_role_available(comp, RoRoF_PassLava)  == IAvail_Now)))
+        if (!(digflags & ToolDig_AttackRoute) && (((action_slb->kind == SlbT_WATER &&  computer_check_room_of_role_available(comp, RoRoF_PassWater) == IAvail_Now)||
+             (action_slb->kind == SlbT_LAVA  &&  computer_check_room_of_role_available(comp, RoRoF_PassLava)  == IAvail_Now))))
         {
             cdig->pos_next.y.stl.num = digstl_y;
             cdig->pos_next.x.stl.num = digstl_x;
@@ -2088,7 +2217,7 @@ ToolDigResult tool_dig_to_pos2_f(struct Computer2 * comp, struct ComputerDig * c
     } else
     {
         SYNCDBG(4,"%s: Player %d does long distance digging",func_name,(int)dungeon->owner);
-        stl_num = dig_to_position(dungeon->owner, gldstl_x, gldstl_y, cdig->direction_around, cdig->hug_side);
+        stl_num = dig_to_position(dungeon->owner, gldstl_x, gldstl_y, cdig->direction_around, cdig->hug_side, blocked);
         if (stl_num == -1) {
             SYNCDBG(5,"%s: Player %d long digging to subtile (%d,%d) preparations failed",func_name,(int)dungeon->owner,(int)gldstl_x,(int)gldstl_y);
             return TDR_ToolDigError;
@@ -2099,6 +2228,13 @@ ToolDigResult tool_dig_to_pos2_f(struct Computer2 * comp, struct ComputerDig * c
         digslb_y = subtile_slab(digstl_y);
     }
     slb = get_slabmap_block(digslb_x, digslb_y);
+    if (digflags & ToolDig_AttackRoute)
+    {
+        if (attack_route_tile(comp, cdig, digstl_x, digstl_y, simulation, &dig_result))
+            return dig_result;
+        if (!attack_route_owned_land(dungeon->owner, digstl_x, digstl_y))
+            return TDR_ToolDigError;
+    }
     struct SlabConfigStats *slabst;
     slabst = get_slab_stats(slb);
     if ((slabst->is_diggable) && (slb->kind != SlbT_GEMS))
@@ -2109,15 +2245,15 @@ ToolDigResult tool_dig_to_pos2_f(struct Computer2 * comp, struct ComputerDig * c
             stl_num = get_subtile_number_at_slab_center(digslb_x,digslb_y);
             if ((find_from_task_list(dungeon->owner, stl_num) < 0) && (!simulation))
             {
-                // Only when the computer has enough gold to cast lvl8, will he consider casting lvl3 power, so he has some gold left.
-                if( computer_able_to_use_power(comp, PwrK_DESTRWALLS, 8, 1))
+                // A wall spell uses its own result, not the bridge-wait result.
+                if (!(digflags & ToolDig_AttackRoute) && computer_able_to_use_power(comp, PwrK_DESTRWALLS, 3, 1))
                 {
                     mapblkw = get_map_block_at(digstl_x, digstl_y-3);
                     slbw = get_slabmap_block(digslb_x, digslb_y-1);
                     if(((mapblkw->flags & SlbAtFlg_Filled) >= 1) && (slabmap_owner(slbw) != dungeon->owner))
                     {
-                        magic_use_available_power_on_subtile(dungeon->owner, PwrK_DESTRWALLS, 3, digstl_x, digstl_y-3, PwCast_Unrevealed, PwMod_Default);
-                        return TDR_BuildBridgeOnSlab;
+                        if (magic_use_available_power_on_subtile(dungeon->owner, PwrK_DESTRWALLS, 3, digstl_x, digstl_y-3, PwCast_Unrevealed, PwMod_Default) > Lb_OK)
+                            return TDR_DigSlab;
                     }
                     else
                     {
@@ -2125,8 +2261,8 @@ ToolDigResult tool_dig_to_pos2_f(struct Computer2 * comp, struct ComputerDig * c
                         slbw = get_slabmap_block(digslb_x, digslb_y+1);
                         if(((mapblkw->flags & SlbAtFlg_Filled) >= 1) && (slabmap_owner(slbw) != dungeon->owner))
                         {
-                            magic_use_available_power_on_subtile(dungeon->owner, PwrK_DESTRWALLS, 3, digstl_x, digstl_y+3, PwCast_Unrevealed, PwMod_Default);
-                            return TDR_BuildBridgeOnSlab;
+                            if (magic_use_available_power_on_subtile(dungeon->owner, PwrK_DESTRWALLS, 3, digstl_x, digstl_y+3, PwCast_Unrevealed, PwMod_Default) > Lb_OK)
+                                return TDR_DigSlab;
                         }
                         else
                         {
@@ -2134,8 +2270,8 @@ ToolDigResult tool_dig_to_pos2_f(struct Computer2 * comp, struct ComputerDig * c
                             slbw = get_slabmap_block(digslb_x-1, digslb_y);
                             if(((mapblkw->flags & SlbAtFlg_Filled) >= 1) && (slabmap_owner(slbw) != dungeon->owner))
                             {
-                                magic_use_available_power_on_subtile(dungeon->owner, PwrK_DESTRWALLS, 3, digstl_x-3, digstl_y, PwCast_Unrevealed, PwMod_Default);
-                                return TDR_BuildBridgeOnSlab;
+                                if (magic_use_available_power_on_subtile(dungeon->owner, PwrK_DESTRWALLS, 3, digstl_x-3, digstl_y, PwCast_Unrevealed, PwMod_Default) > Lb_OK)
+                                    return TDR_DigSlab;
                             }
                             else
                             {
@@ -2143,8 +2279,8 @@ ToolDigResult tool_dig_to_pos2_f(struct Computer2 * comp, struct ComputerDig * c
                                 slbw = get_slabmap_block(digslb_x+1, digslb_y);
                                 if(((mapblkw->flags & SlbAtFlg_Filled) >= 1) && (slabmap_owner(slbw) != dungeon->owner))
                                 {
-                                    magic_use_available_power_on_subtile(dungeon->owner, PwrK_DESTRWALLS, 3, digstl_x+3, digstl_y, PwCast_Unrevealed, PwMod_Default);
-                                    return TDR_BuildBridgeOnSlab;
+                                    if (magic_use_available_power_on_subtile(dungeon->owner, PwrK_DESTRWALLS, 3, digstl_x+3, digstl_y, PwCast_Unrevealed, PwMod_Default) > Lb_OK)
+                                        return TDR_DigSlab;
                                 }
                             }
                         }
@@ -2463,72 +2599,109 @@ long task_dig_to_gold(struct Computer2 *comp, struct ComputerTask *ctask)
     }
 }
 
+static long fail_attack_route(struct Computer2 *comp, struct ComputerTask *ctask)
+{
+    if (comp->ongoing_process == ctask->cproc_idx) comp->task_state = CTaskSt_Select;
+    PlayerNumber enemy = ctask->dig_somewhere.target_plyr_idx;
+    struct Coord3d dest = ctask->dig_somewhere.endpos;
+    suspend_task_process(comp, ctask);
+    computer_retry_attack_route(comp, enemy, &dest);
+    return CTaskRet_Unk0;
+}
+
+static TbBool attack_route_has_frontier(const struct ComputerTask *ctask, const struct Coord3d *pos, PlayerNumber owner)
+{
+    MapSubtlCoord x = pos->x.stl.num, y = pos->y.stl.num;
+    if (!attack_route_owned_land(owner, x, y)) return false;
+    const PlayerNumber enemy = ctask->dig_somewhere.target_plyr_idx;
+    for (int i = 0; i < SMALL_AROUND_LENGTH; ++i)
+    {
+        MapSubtlCoord nx = x + STL_PER_SLB * small_around[i].delta_x;
+        MapSubtlCoord ny = y + STL_PER_SLB * small_around[i].delta_y;
+        if (attack_route_owned_land(enemy, nx, ny)) return true;
+        if (subtile_has_slab(nx, ny))
+        {
+            const struct SlabMap *slb = get_slabmap_for_subtile(nx, ny);
+            if (slabmap_owner(slb) == enemy && slab_kind_is_door(slb->kind)) return true;
+        }
+    }
+    return false;
+}
+
+static long complete_attack_route(struct Computer2 *comp, struct ComputerTask *ctask, const struct Coord3d *pos)
+{
+    struct ComputerProcess *cproc = get_computer_process(comp, ctask->cproc_idx);
+    if (cproc == NULL) return fail_attack_route(comp, ctask);
+    ctask->dig.pos_begin = *pos;
+    ctask->dig.pos_begin.x.val = subtile_coord_center(stl_slab_center_subtile(pos->x.stl.num));
+    ctask->dig.pos_begin.y.val = subtile_coord_center(stl_slab_center_subtile(pos->y.stl.num));
+    cproc->process_parameter_5 = computer_task_index(ctask);
+    computer_process_func_list[cproc->func_complete](comp, cproc);
+    suspend_task_process(comp, ctask);
+    cproc->process_parameter_5 = 0;
+    return CTaskRet_Unk1;
+}
+
 /** Dig a path to be able to attack another player. */
 long task_dig_to_attack(struct Computer2 *comp, struct ComputerTask *ctask)
 {
-    SYNCDBG(9,"Starting");
-    if ((get_gameturn() - ctask->created_turn) > COMPUTER_DIG_ROOM_TIMEOUT)
-    {
-      comp->task_state = CTaskSt_Select;
-      remove_task(comp, ctask);
-      return CTaskRet_Unk0;
-    }
+    PlayerNumber owner = comp->dungeon->owner;
+    if (!players_are_enemies(owner, ctask->dig_somewhere.target_plyr_idx))
+        return fail_attack_route(comp, ctask);
+    // Reuse the existing timestamp as the last *physical* progress time.
+    // starting_position is otherwise unused by this task type.
     if (ctask->dig.pos_next.x.val > 0)
     {
-        struct SlabMap *slb = get_slabmap_for_subtile(ctask->dig.pos_next.x.stl.num, ctask->dig.pos_next.y.stl.num);
-        if (slabmap_owner(slb) != comp->dungeon->owner)
+        struct Coord3d *next = &ctask->dig.pos_next;
+        if (attack_route_owned_land(owner, next->x.stl.num, next->y.stl.num))
         {
-            return CTaskRet_Unk4;
-        }
-        if (flag_is_set(ctask->flags, ComTsk_AddTrapLocation))
-        {
-            add_to_trap_locations(comp, &ctask->dig.pos_next); // add the dug slab to the list of potential trap locations
-            ctask->lastrun_turn++;
-            if (ctask->lastrun_turn > 5)
+            if (next->x.val != ctask->starting_position.x.val || next->y.val != ctask->starting_position.y.val)
             {
-                clear_flag(ctask->flags, ComTsk_AddTrapLocation);  // add the first 5 dug slabs to the list
-            }
-        }
-    }
-    ToolDigResult dig_result = tool_dig_to_pos2(comp, &ctask->dig, false, ToolDig_BasicOnly);
-    switch(dig_result)
-    {
-        case TDR_ReachedDestination:
-            {
-                struct ComputerProcess *cproc;
-                cproc = get_computer_process(comp, ctask->cproc_idx);
-                cproc->process_parameter_5 = computer_task_index(ctask);
-                computer_process_func_list[cproc->func_complete](comp, cproc);
-            }
-            suspend_task_process(comp, ctask);
-            return TDR_ReachedDestination;
-        case TDR_DigSlab:
-            for (int i = 0; i < SMALL_AROUND_MID_LENGTH; i++)
-            {
-                MapSubtlCoord stl_x = ctask->dig.pos_next.x.stl.num + slab_subtile(small_around_mid[i].delta_x,0);
-                MapSubtlCoord stl_y = ctask->dig.pos_next.y.stl.num + slab_subtile(small_around_mid[i].delta_y,0);
-                if (xy_walkable(stl_x, stl_y, ctask->dig_somewhere.target_plyr_idx)) {
-                    remove_task(comp, ctask);
-                    {
-                        struct ComputerProcess *cproc;
-                        cproc = get_computer_process(comp, ctask->cproc_idx);
-                        cproc->process_parameter_5 = computer_task_index(ctask);
-                        computer_process_func_list[cproc->func_complete](comp, cproc);
-                    }
-                    suspend_task_process(comp, ctask);
-                    return CTaskRet_Unk0;
+                ctask->starting_position = *next;
+                ctask->created_turn = get_gameturn();
+                if (flag_is_set(ctask->flags, ComTsk_AddTrapLocation))
+                {
+                    add_to_trap_locations(comp, next);
+                    if (++ctask->lastrun_turn > 5) clear_flag(ctask->flags, ComTsk_AddTrapLocation);
                 }
             }
+            if (attack_route_has_frontier(ctask, next, owner)) return complete_attack_route(comp, ctask, next);
+        }
+        else
+        {
+            if ((GameTurnDelta)(get_gameturn() - ctask->created_turn) > COMPUTER_DIG_ROOM_TIMEOUT ||
+                attack_route_hug_blocked(next->x.stl.num, next->y.stl.num, owner))
+                return fail_attack_route(comp, ctask);
+            const struct SlabMap *slb = get_slabmap_for_subtile(next->x.stl.num, next->y.stl.num);
+            if (slab_kind_is_liquid(slb->kind))
+            {
+                ctask->ottype = CTT_DigToAttack;
+                ctask->ttype = CTT_WaitForBridge;
+                ctask->created_turn = get_gameturn();
+            }
+            return CTaskRet_Unk4;
+        }
+    }
+    if (attack_route_has_frontier(ctask, &ctask->dig.pos_begin, owner))
+        return complete_attack_route(comp, ctask, &ctask->dig.pos_begin);
+    if ((GameTurnDelta)(get_gameturn() - ctask->created_turn) > COMPUTER_DIG_ROOM_TIMEOUT)
+        return fail_attack_route(comp, ctask);
+    ToolDigResult dig_result = tool_dig_to_pos2(comp, &ctask->dig, false, ToolDig_AttackRoute | ToolDig_AllowLiquidWBridge);
+    switch (dig_result)
+    {
+        case TDR_ReachedDestination:
+            if (attack_route_has_frontier(ctask, &ctask->dig.pos_next, owner))
+                return complete_attack_route(comp, ctask, &ctask->dig.pos_next);
+            return fail_attack_route(comp, ctask);
+        case TDR_DigSlab:
             return CTaskRet_Unk0;
         case TDR_BuildBridgeOnSlab:
             ctask->ottype = ctask->ttype;
             ctask->ttype = CTT_WaitForBridge;
+            ctask->created_turn = get_gameturn(); // bridge-specific timeout starts now
             return CTaskRet_Unk4;
-        case TDR_ToolDigError:
         default:
-            comp->task_state = CTaskSt_Select;
-            suspend_task_process(comp, ctask);
-            return dig_result;
+            return fail_attack_route(comp, ctask);
     }
 }
 
@@ -2654,6 +2827,16 @@ long task_magic_call_to_arms(struct Computer2 *comp, struct ComputerTask *ctask)
     case 1:
         if ((get_gameturn() - ctask->lastrun_turn) < ctask->delay) {
             return CTaskRet_Unk2;
+        }
+        if (ctask->magic_cta.offensive_min_ratio != 0 &&
+            (!computer_attack_numbers_ok(comp, ctask->magic_cta.offensive_enemy,
+                ctask->magic_cta.offensive_min_ratio, ctask->magic_cta.offensive_min_ratio == 125) ||
+             !computer_attack_free_ok(comp, ctask->magic_cta.offensive_min_ratio == 125 ? 25 : 50)))
+        {
+            if (dungeon->cta_start_turn > 0)
+                try_game_action(comp, dungeon->owner, GA_StopPwrCall2Arms, 5, 0, 0, 0, 0);
+            remove_task(comp, ctask);
+            return CTaskRet_Unk0;
         }
         SYNCDBG(7,"Player %d casts CTA at (%d,%d)",(int)dungeon->owner, (int)ctask->magic_cta.target_pos.x.stl.num, (int)ctask->magic_cta.target_pos.y.stl.num);
         if (try_game_action(comp, dungeon->owner, GA_UsePwrCall2Arms, 5, ctask->magic_cta.target_pos.x.stl.num, ctask->magic_cta.target_pos.y.stl.num, 1, 1) >= Lb_OK) {
@@ -3439,6 +3622,37 @@ long task_wait_for_bridge(struct Computer2 *comp, struct ComputerTask *ctask)
     SYNCDBG(9, "Starting");
     PlayerNumber plyr_idx;
     plyr_idx = comp->dungeon->owner;
+    if (ctask->ottype == CTT_DigToAttack)
+    {
+        MapSubtlCoord sx = ctask->dig.pos_next.x.stl.num, sy = ctask->dig.pos_next.y.stl.num;
+        if (!subtile_has_slab(sx, sy)) return fail_attack_route(comp, ctask);
+        const struct SlabMap *slb = get_slabmap_for_subtile(sx, sy);
+        if (!slab_kind_is_liquid(slb->kind))
+        {
+            if (!attack_route_owned_land(plyr_idx, sx, sy))
+                return fail_attack_route(comp, ctask);
+            ctask->dig.pos_begin = ctask->dig.pos_next;
+            ctask->ttype = CTT_DigToAttack;
+            ctask->created_turn = get_gameturn();
+            return CTaskRet_Unk1;
+        }
+        if ((GameTurnDelta)(get_gameturn() - ctask->created_turn) > COMPUTER_DIG_ROOM_TIMEOUT)
+            return fail_attack_route(comp, ctask);
+        RoomRole role = slb->kind == SlbT_WATER ? RoRoF_PassWater : RoRoF_PassLava;
+        for (RoomKind kind = 1; kind < game.conf.slab_conf.room_types_count; ++kind)
+        {
+            if (!room_role_matches(kind, role) || computer_check_room_available(comp, kind) != IAvail_Now ||
+                !can_build_room_at_slab(plyr_idx, kind, subtile_slab(sx), subtile_slab(sy))) continue;
+            if (try_game_action(comp, plyr_idx, GA_PlaceRoom, 0, sx, sy, 1, kind) > Lb_OK)
+            {
+                ctask->dig.pos_begin = ctask->dig.pos_next;
+                ctask->ttype = CTT_DigToAttack;
+                ctask->created_turn = get_gameturn();
+                return CTaskRet_Unk1;
+            }
+        }
+        return CTaskRet_Unk4;
+    }
     if (get_gameturn() - ctask->created_turn > COMPUTER_DIG_ROOM_TIMEOUT)
     {
         //If the task has been active too long, restart the process to try a different approach.
@@ -3910,7 +4124,7 @@ TbBool create_task_magic_battle_call_to_arms(struct Computer2 *comp, struct Coor
     return true;
 }
 
-TbBool create_task_magic_support_call_to_arms(struct Computer2 *comp, struct Coord3d *pos, long cta_duration, long repeat_num)
+TbBool create_task_magic_support_call_to_arms(struct Computer2 *comp, struct Coord3d *pos, long cta_duration, long repeat_num, PlayerNumber enemy, int min_ratio)
 {
     struct ComputerTask *ctask;
     SYNCDBG(7,"Starting");
@@ -3931,6 +4145,8 @@ TbBool create_task_magic_support_call_to_arms(struct Computer2 *comp, struct Coo
     ctask->magic_cta.target_pos.y.val = pos->y.val;
     ctask->magic_cta.target_pos.z.val = pos->z.val;
     ctask->magic_cta.repeat_num = repeat_num;
+    ctask->magic_cta.offensive_min_ratio = min_ratio;
+    ctask->magic_cta.offensive_enemy = enemy;
     ctask->cta_duration = cta_duration;
     return true;
 }

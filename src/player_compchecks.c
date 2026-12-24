@@ -737,7 +737,7 @@ struct Room *get_hated_room_for_quick_attack(struct Computer2 *comp)
     for (long i = 0; i < PLAYERS_COUNT; i++)
     {
         struct THate* hate = &hates[i];
-        if (players_are_enemies(comp->dungeon->owner, hate->plyr_idx))
+        if (computer_attack_numbers_ok(comp, hate->plyr_idx, 75, false))
         {
             if (hate->pos_near != NULL)
             {
@@ -761,13 +761,12 @@ long computer_check_for_quick_attack(struct Computer2 *comp, struct ComputerChec
 {
     SYNCDBG(8,"Starting");
     struct Dungeon* dungeon = comp->dungeon;
-    long attack_percentage = check->primary_parameter;
+    long attack_percentage = min(80, max(60, check->primary_parameter));
     long cta_duration = check->secondary_parameter;
-    long min_creatures_to_attack = check->tertiary_parameter;
-    int max_attack_amount = attack_percentage * dungeon->num_active_creatrs / 100;
+    int max_attack_amount = max(1, attack_percentage * dungeon->num_active_creatrs / 100);
     unsigned long creatures_to_fight_amount;
 
-    if (min_creatures_to_attack >= max_attack_amount) {
+    if (!computer_attack_free_ok(comp, 50)) {
         return CTaskRet_Unk4;
     }
     if (!computer_able_to_use_power(comp, PwrK_CALL2ARMS, 1, 3)) {
@@ -786,12 +785,12 @@ long computer_check_for_quick_attack(struct Computer2 *comp, struct ComputerChec
     pos.y.val = subtile_coord_center(room->central_stl_y);
     pos.z.val = subtile_coord(1,0);
     creatures_to_fight_amount = count_creatures_availiable_for_fight(comp, &pos);
-    if (creatures_to_fight_amount <= min_creatures_to_attack) {
+    if (creatures_to_fight_amount == 0 || 100LL * creatures_to_fight_amount < 50LL * dungeon->num_active_creatrs) {
         return CTaskRet_Unk4;
     }
     if (creatures_to_fight_amount > max_attack_amount)
         creatures_to_fight_amount = max_attack_amount;
-    if (!create_task_magic_support_call_to_arms(comp, &pos, cta_duration, creatures_to_fight_amount)) {
+    if (!create_task_magic_support_call_to_arms(comp, &pos, cta_duration, creatures_to_fight_amount, room->owner, 75)) {
         return CTaskRet_Unk4;
     }
     SYNCLOG("Player %d decided to attack %s owned by player %d",(int)dungeon->owner,room_code_name(room->kind),(int)room->owner);

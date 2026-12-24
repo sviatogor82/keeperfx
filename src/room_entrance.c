@@ -266,7 +266,7 @@ static ThingModel evolution_line_key(const struct Thing *creature)
 // Check exactly one configured edge. Current ownership, not birth ownership,
 // determines participation. A Keeper supplies their own source creatures;
 // targets consume the quota across the whole map, separately for each line.
-static TbBool evolution_edge_allowed(const struct Dungeon *dungeon, ThingModel source,
+static int64_t evolution_edge_remaining(const struct Dungeon *dungeon, ThingModel source,
     ThingModel target, ThingModel source_line)
 {
     const int32_t ratio = get_creature_evolution_ratio(source);
@@ -316,7 +316,14 @@ static TbBool evolution_edge_allowed(const struct Dungeon *dungeon, ThingModel s
         }
         idx = creature->next_of_class;
     }
-    return own_source >= (int64_t)ratio * (global_target + 1);
+    if (ratio <= 0) return 0;
+    return max(0, own_source / ratio - global_target);
+}
+
+static TbBool evolution_edge_allowed(const struct Dungeon *dungeon, ThingModel source,
+    ThingModel target, ThingModel source_line)
+{
+    return evolution_edge_remaining(dungeon, source, target, source_line) > 0;
 }
 
 // Portal acquisition creates a new individual in the ordinary line. A same-
@@ -395,6 +402,44 @@ TbBool creature_will_generate_for_dungeon(const struct Dungeon * dungeon, ThingM
     }
 
     return true;
+}
+
+/* Current recruitment capacity, not a forecast of future rooms, evolution or
+ * other players' recruitment. Each ordinary incoming edge has its own global
+ * quota; only ordinary-line portal arrivals consume it. Count the common
+ * attraction slots once and cap forced availability when rooms are missing. */
+int64_t computer_current_portal_recruits(const struct Dungeon *dungeon)
+{
+    if (dungeon_invalid(dungeon) || !dungeon_has_room_of_role(dungeon, RoRoF_CrPoolSpawn))
+        return 0;
+    int64_t ordinary = 0, exempt = 0;
+    const long slots = max(0, dungeon->max_creatures_attracted - count_creatures_for_attraction_limit(dungeon));
+    for (ThingModel model = 1; evolution_model_valid(model); ++model)
+    {
+        if (creature_kind_is_for_dungeon_diggers_list(dungeon->owner, model) ||
+            !creature_will_generate_for_dungeon(dungeon, model))
+            continue;
+        int64_t available = game.pool.crtr_kind[model];
+        for (ThingModel source = 1; evolution_model_valid(source); ++source)
+        {
+            const struct CreatureModelConfig *cfg = creature_stats_get(source);
+            if (get_creature_evolution_ratio(source) > 0 && cfg->grow_up == model && cfg->grow_up_level != 1)
+                available = min(available, evolution_edge_remaining(dungeon, source, model, 0));
+        }
+        const struct CreatureModelConfig *cfg = creature_stats_get(model);
+        for (int i = 0; i < ENTRANCE_ROOMS_COUNT; ++i)
+        {
+            RoomKind room = cfg->entrance_rooms[i];
+            if (room != RoK_NONE && get_room_slabs_count(dungeon->owner, room) < cfg->entrance_slabs_req[i])
+            {
+                available = min(available, max(0, (int)dungeon->creature_force_enabled[model] - dungeon->creature_models_joined[model]));
+                break;
+            }
+        }
+        if (get_creature_ignore_attraction_limit(model)) exempt += available;
+        else ordinary += available;
+    }
+    return exempt + min(ordinary, slots);
 }
 
 TbBool remove_creature_from_generate_pool(ThingModel crmodel)

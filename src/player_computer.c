@@ -438,7 +438,8 @@ unsigned long count_creatures_availiable_for_fight(struct Computer2 *comp, struc
         }
         i = cctrl->players_next_creature_idx;
         // Thing list loop body
-        if (cctrl->combat_flags == 0)
+        if (cctrl->combat_flags == 0 &&
+            !any_flag_is_set(cctrl->creature_state_flags, (TF2_Spectator | TF2_SummonedCreature)))
         {
             if ((pos == NULL) || creature_can_navigate_to(thing, pos, NavRtF_NoOwner)) {
                 count++;
@@ -529,11 +530,11 @@ void get_opponent(struct Computer2 *comp, struct THate hates[])
             {
                 if (search_spiral(pos, hate->plyr_idx, 25, xy_walkable) == 25)
                 {
-                    pos->x.val = 0;
+                    /* The terrain can change again; retain the remembered position. */
                 } else
                 if (find_from_task_list_by_subtile(dungeon->owner, pos->x.stl.num, pos->y.stl.num) >= 0)
                 {
-                    pos->x.val = 0;
+                    /* Already marked work is not grounds to discard intelligence. */
                 } else
                 {
                     long dist = grid_distance(pos->x.stl.num, pos->y.stl.num, dnstl_x, dnstl_y);
@@ -545,6 +546,28 @@ void get_opponent(struct Computer2 *comp, struct THate hates[])
                 }
             }
             ptidx = (ptidx + 1) % COMPUTER_SPARK_POSITIONS_COUNT;
+        }
+        if (hate->pos_near == NULL && players_are_enemies(dungeon->owner, hate->plyr_idx) &&
+            player_has_heart(hate->plyr_idx) &&
+            (oprel->last_interaction_turn == 0 || (GameTurnDelta)(get_gameturn() - oprel->last_interaction_turn) >= 300 * max(1, turns_per_second)))
+        {
+            oprel->last_interaction_turn = get_gameturn();
+            struct Coord3d *pos = &oprel->pos_A[oprel->next_idx];
+            for (MapSlabCoord y = 0; y < game.map_tiles_y; ++y)
+                for (MapSlabCoord x = 0; x < game.map_tiles_x; ++x)
+                {
+                    const MapSubtlCoord sx = slab_subtile_center(x), sy = slab_subtile_center(y);
+                    if (!subtile_revealed(sx, sy, dungeon->owner) || !xy_walkable(sx, sy, hate->plyr_idx)) continue;
+                    long dist = grid_distance(sx, sy, dnstl_x, dnstl_y);
+                    if (dist >= hate->distance_near) continue;
+                    hate->distance_near = dist;
+                    pos->x.val = subtile_coord_center(sx);
+                    pos->y.val = subtile_coord_center(sy);
+                    pos->z.val = subtile_coord(1,0);
+                    hate->pos_near = pos;
+                }
+            if (hate->pos_near != NULL)
+                oprel->next_idx = (oprel->next_idx + 1) % COMPUTER_SPARK_POSITIONS_COUNT;
         }
     }
 }
@@ -1522,6 +1545,14 @@ TbBool process_processes_and_task(struct Computer2 *comp)
         {
             if (computer_process_is_terminal(cproc) || result == CProcRet_Finish || result == CProcRet_Unk3)
                 select_next_computer_process(comp);
+            else if (result == CProcRet_Fail &&
+                (cproc->func_check == cpfl_computer_check_attack1 || cproc->func_check == cpfl_computer_check_safe_attack) &&
+                process_has_active_task(comp, idx))
+            {
+                // The linked route continues in process_tasks; other strategic
+                // processes (economy, rooms, research) must be able to run.
+                select_next_computer_process(comp);
+            }
             else if (result == CProcRet_Fail && !process_has_active_task(comp, idx))
             {
                 suspend_process(comp, cproc);
