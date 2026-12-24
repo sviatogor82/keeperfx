@@ -49,6 +49,8 @@ void gui_previous_battle(struct GuiButton *gbtn);
 
 short zoom_to_fight(PlayerNumber plyr_idx);
 
+void draw_level_elapsed_timer(void);
+long level_elapsed_timer_offset(void);
 void draw_bonus_timer(void);
 TbBool bonus_timer_enabled(void);
 void draw_timer(void);

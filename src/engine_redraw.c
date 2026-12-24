@@ -1121,12 +1121,13 @@ void redraw_display(void)
             h *= 2;
         }
         long pos_x = MyScreenWidth - w - 16 * units_per_pixel / 16;
-        long pos_y = 16 * units_per_pixel / 16;
+        long pos_y = 16 * units_per_pixel / 16 + level_elapsed_timer_offset();
         LbTextSetWindow(pos_x, pos_y, w, h);
         draw_slab64k(pos_x, pos_y, units_per_pixel, w, h);
         LbTextDrawResized(0/pixel_size, 0/pixel_size, tx_units_per_px, text);
         LbTextSetWindow(0/pixel_size, 0/pixel_size, MyScreenWidth/pixel_size, MyScreenHeight/pixel_size);
     }
+    draw_level_elapsed_timer();
     draw_eastegg();
   //show_onscreen_msg(8, "Physical(%d,%d) Graphics(%d,%d) Lens(%d,%d)", (int)lbDisplay.PhysicalScreenWidth, (int)lbDisplay.PhysicalScreenHeight, (int)lbDisplay.GraphicsScreenWidth, (int)lbDisplay.GraphicsScreenHeight, (int)eye_lens_width, (int)eye_lens_height);
     SYNCDBG(7,"Finished");

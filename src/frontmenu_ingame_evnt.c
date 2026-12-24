@@ -361,6 +361,99 @@ short zoom_to_fight(PlayerNumber plyr_idx)
     return false;
 }
 
+/* Permanent level clock. Use the configured normal game speed as the
+ * conversion rate, not the current scheduler speed or render FPS. Changing
+ * speed during play therefore accelerates the clock without a time jump.
+ * play_gameturn is already saved and is not advanced while paused. */
+static void format_level_elapsed_time(char *text, size_t text_size, GameTurn turn, long normal_rate)
+{
+    const unsigned long total_seconds = (unsigned long)turn / (normal_rate > 0 ? (unsigned long)normal_rate : 20UL);
+    snprintf(text, text_size, "%02lu:%02lu:%02lu", total_seconds / 3600UL,
+        (total_seconds / 60UL) % 60UL, total_seconds % 60UL);
+}
+
+/* The plaque is about 60 x 20 in the original 640-pixel UI scale.
+ * Reserve the same top strip for the existing right-hand timer overlays. */
+long level_elapsed_timer_offset(void)
+{
+    return scale_value_for_resolution(24);
+}
+
+void draw_level_elapsed_timer(void)
+{
+    char text[32];
+    format_level_elapsed_time(text, sizeof(text), get_gameturn(), start_params.num_fps);
+    const long digit_w = scale_value_for_resolution(7);
+    const long digit_h = scale_value_for_resolution(9);
+    const long colon_w = scale_value_for_resolution(3);
+    const long pad = scale_value_for_resolution(6);
+    const long panel_h = scale_value_for_resolution(20);
+    long text_w = 0;
+    for (const char *c = text; *c; ++c)
+        text_w += (*c == ':') ? colon_w : digit_w;
+    const long panel_w = max(scale_value_for_resolution(60), text_w + 2 * pad);
+    if (panel_w > MyScreenWidth || panel_h > MyScreenHeight)
+        return;
+
+    /* Use the actual Paused plaque artwork at two thirds of its scale.
+     * draw_slab64k positions its upper-left corner outside its interior.
+     * Account for both the inset and corner extent to align to the screen. */
+    const int frame_upp = max(1, (units_per_pixel * 2 + 1) / 3);
+    const long border = scale_value_for_resolution_with_upp(6, frame_upp);
+    const struct TbSprite *corner = get_button_sprite(GBS_borders_frame_thck_tl);
+    if (corner->SWidth == 0 || corner->SHeight == 0)
+        return;
+    const int sprite_upp = calculate_relative_upp(16, frame_upp, corner->SWidth);
+    const struct TbSprite *tr = get_button_sprite(GBS_borders_frame_thck_tr);
+    const struct TbSprite *bl = get_button_sprite(GBS_borders_frame_thck_bl);
+    const struct TbSprite *br = get_button_sprite(GBS_borders_frame_thck_br);
+    const long corner_w = max((tr->SWidth * sprite_upp + 8) / 16, (br->SWidth * sprite_upp + 8) / 16);
+    const long corner_h = max((bl->SHeight * sprite_upp + 8) / 16, (br->SHeight * sprite_upp + 8) / 16);
+    const long panel_x = MyScreenWidth - panel_w;
+    const long inner_w = max(1, panel_w + border - corner_w);
+    const long inner_h = max(1, panel_h + border - corner_h);
+    const unsigned int old_flags = lbDisplay.DrawFlags;
+    TbGraphicsWindow old_window;
+    LbScreenStoreGraphicsWindow(&old_window);
+    /* The native frame clips against the screen. Keep the timer and its
+     * digits within the reserved top strip, regardless of the previous view. */
+    LbScreenSetGraphicsWindow(0, 0, MyScreenWidth, panel_h);
+    lbDisplay.DrawFlags = 0;
+    draw_slab64k(panel_x + border, border, frame_upp, inner_w, inner_h);
+
+    long x = panel_x + (panel_w - text_w) / 2;
+    for (const char *c = text; *c; ++c)
+    {
+        if (*c == ':')
+        {
+            /* The gold counter has digit sprites but no colon. Use two
+             * small palette-matched gold dots with the same dark shadow. */
+            const long dot = max(1, scale_value_for_resolution(1));
+            const long dx = x + (colon_w - dot) / 2;
+            const long dy = (panel_h - digit_h) / 2;
+            const long shadow = max(1, dot / 2);
+            LbDrawBox(dx + shadow, dy + digit_h / 4 + shadow, dot, dot, colours[0][0][0]);
+            LbDrawBox(dx + shadow, dy + 3 * digit_h / 4 + shadow, dot, dot, colours[0][0][0]);
+            LbDrawBox(dx, dy + digit_h / 4, dot, dot, colours[15][12][4]);
+            LbDrawBox(dx, dy + 3 * digit_h / 4, dot, dot, colours[15][12][4]);
+            x += colon_w;
+        }
+        else
+        {
+            const struct TbSprite *spr = get_button_sprite(GBS_fontchars_number_dig0 + (*c - '0'));
+            if (spr->SWidth && spr->SHeight)
+            {
+                const long w = min(digit_w, max(1, digit_h * spr->SWidth / spr->SHeight));
+                const long h = min(digit_h, max(1, w * spr->SHeight / spr->SWidth));
+                LbSpriteDrawScaled(x + (digit_w - w) / 2, (panel_h - h) / 2, spr, w, h);
+            }
+            x += digit_w;
+        }
+    }
+    lbDisplay.DrawFlags = old_flags;
+    LbScreenLoadGraphicsWindow(&old_window);
+}
+
 void draw_bonus_timer(void)
 {
     int nturns = game.bonus_time - get_gameturn();
@@ -410,6 +503,7 @@ void draw_bonus_timer(void)
         struct GuiMenu *gmnu = get_active_menu(menu_id_to_number(GMnu_MAIN));
         scr_x = (gmnu->width + (width >> 1) - 16 * units_per_pixel / 16);
     }
+    scr_y += level_elapsed_timer_offset();
     LbTextSetWindow(scr_x, scr_y, width, height);
     draw_slab64k(scr_x, scr_y, units_per_pixel, width, height);
     int tx_units_per_px;
@@ -486,6 +580,7 @@ void draw_timer(void)
     {
         scr_y <<= 2;
     }
+    scr_y += level_elapsed_timer_offset();
     LbTextSetWindow(scr_x, scr_y, width, height);
     draw_slab64k(scr_x, scr_y, units_per_pixel, width, height);
     int tx_units_per_px;
@@ -638,6 +733,7 @@ void draw_script_timer(PlayerNumber plyr_idx, unsigned char timer_id, unsigned l
         struct GuiMenu *gmnu = get_active_menu(menu_id_to_number(GMnu_MAIN));
         scr_x = (gmnu->width + (width >> 1) - 16 * units_per_pixel / 16);
     }
+    scr_y += level_elapsed_timer_offset();
     LbTextSetWindow(scr_x, scr_y, width, height);
     draw_slab64k(scr_x, scr_y, units_per_pixel, width, height);
     int tx_units_per_px;
@@ -717,6 +813,7 @@ void draw_script_variable(PlayerNumber plyr_idx, unsigned char valtype, unsigned
     {
         scr_x -= ((width + (width >> 1)) - 16 * units_per_pixel / 16);
     }
+    scr_y += level_elapsed_timer_offset();
     LbTextSetWindow(scr_x, scr_y, width, height);
     draw_slab64k(scr_x, scr_y, units_per_pixel, width, height);
     int tx_units_per_px;
