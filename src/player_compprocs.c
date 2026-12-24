@@ -1239,7 +1239,7 @@ long computer_completed_attack1(struct Computer2 *comp, struct ComputerProcess *
     const long number = min(max(1, share * dungeon->num_active_creatrs / 100),
         (long)count_creatures_availiable_for_fight(comp, NULL));
     struct Coord3d *pos = &ctask->dig.pos_begin;
-    if (!xy_walkable(pos->x.stl.num, pos->y.stl.num, dungeon->owner) || number <= 0)
+    if (!computer_attack_staging_land(dungeon->owner,pos->x.stl.num,pos->y.stl.num) || number <= 0)
         return CProcRet_Wait;
     if (computer_able_to_use_power(comp, PwrK_HAND, 1, 1) && create_task_pickup_for_attack(comp, pos, number))
     {

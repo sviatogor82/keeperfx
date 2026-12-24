@@ -513,6 +513,7 @@ TbBool computer_research_training_reassignment(const struct Computer2 *comp, con
 TbBool creature_could_be_placed_in_better_room(const struct Computer2 *comp, const struct Thing *thing);
 CreatureJob get_job_to_place_creature_in_room(const struct Computer2 *comp, const struct Thing *thing);
 long xy_walkable(MapSubtlCoord stl_x, MapSubtlCoord stl_y, long plyr_idx);
+TbBool computer_attack_staging_land(PlayerNumber owner, MapSubtlCoord x, MapSubtlCoord y);
 /******************************************************************************/
 struct ComputerTask *get_computer_task(long idx);
 struct ComputerTask *get_task_in_progress(struct Computer2 *comp, ComputerTaskType ttype);

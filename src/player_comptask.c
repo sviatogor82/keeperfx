@@ -1861,9 +1861,10 @@ static TbBool attack_route_try_wall(struct Computer2 *comp, MapSubtlCoord x, Map
     if (get_slab_stats(slb)->category != SlbAtCtg_FortifiedWall ||
         !players_are_enemies(comp->dungeon->owner, slabmap_owner(slb)) ||
         slab_kind_is_indestructible(slb->kind) || comp->tasks_did <= 0 ||
-        !computer_able_to_use_power(comp, PwrK_DESTRWALLS, 3, 1))
+        !computer_able_to_use_power(comp, PwrK_DESTRWALLS, 1, 1))
         return false;
-    if (magic_use_available_power_on_subtile(comp->dungeon->owner, PwrK_DESTRWALLS, 3,
+    // Index 1 destroys the central slab only; no collateral damage to allied walls.
+    if (magic_use_available_power_on_subtile(comp->dungeon->owner, PwrK_DESTRWALLS, 1,
             x, y, PwCast_Unrevealed, PwMod_Default) <= Lb_OK)
         return false;
     --comp->tasks_did;
@@ -2609,10 +2610,22 @@ static long fail_attack_route(struct Computer2 *comp, struct ComputerTask *ctask
     return CTaskRet_Unk0;
 }
 
+/* A completed allied staging slab is usable only if the existing game rule
+ * actually permits the computer to drop an ordinary creature there. */
+TbBool computer_attack_staging_land(PlayerNumber owner, MapSubtlCoord x, MapSubtlCoord y)
+{
+    if (attack_route_owned_land(owner,x,y)) return true;
+    if (!subtile_has_slab(x,y) || !game.conf.rules[owner].game.allies_share_drop) return false;
+    const struct SlabMap *slb=get_slabmap_for_subtile(x,y);
+    PlayerNumber land=slabmap_owner(slb);
+    return players_are_mutual_allies(owner,land) && attack_route_owned_land(land,x,y)
+        && can_drop_thing_here(x,y,owner,0);
+}
+
 static TbBool attack_route_has_frontier(const struct ComputerTask *ctask, const struct Coord3d *pos, PlayerNumber owner)
 {
     MapSubtlCoord x = pos->x.stl.num, y = pos->y.stl.num;
-    if (!attack_route_owned_land(owner, x, y)) return false;
+    if (!computer_attack_staging_land(owner,x,y)) return false;
     const PlayerNumber enemy = ctask->dig_somewhere.target_plyr_idx;
     for (int i = 0; i < SMALL_AROUND_LENGTH; ++i)
     {
@@ -2642,67 +2655,227 @@ static long complete_attack_route(struct Computer2 *comp, struct ComputerTask *c
     return CTaskRet_Unk1;
 }
 
-/** Dig a path to be able to attack another player. */
+/* Strategic attack planner only. Costs are per slab, not per subtile.
+ * Existing land is cheap; construction is dearer. The search stops at a
+ * future owned (or legally shareable allied) staging slab adjacent to the selected enemy. Allied slabs
+ * may be crossed, but do not grant building/claiming rights. No save data
+ * or creature navigation is changed. Scratch memory is local to the call. */
+enum AttackRouteCell { ARC_Blocked = 0, ARC_Own = 1, ARC_Ally = 2,
+    ARC_Claim = 3, ARC_Dig = 4, ARC_Bridge = 5, ARC_Wall = 6 };
+struct AttackRouteNode {
+    int cost, parent, heap_index;
+    unsigned char kind, goal;
+};
+struct AttackRouteSearch {
+    struct AttackRouteNode *nodes;
+    int *heap;
+    int count, w, h, minx, miny, maxx, maxy;
+};
+static int attack_astar_h(const struct AttackRouteSearch *s, int n)
+{
+    int x=n%s->w, y=n/s->w;
+    return (x<s->minx ? s->minx-x : x>s->maxx ? x-s->maxx : 0)
+        + (y<s->miny ? s->miny-y : y>s->maxy ? y-s->maxy : 0);
+}
+static TbBool attack_astar_less(const struct AttackRouteSearch *s, int a, int b)
+{
+    int fa=s->nodes[a].cost+attack_astar_h(s,a), fb=s->nodes[b].cost+attack_astar_h(s,b);
+    if (fa!=fb) return fa<fb;
+    if (s->nodes[a].cost!=s->nodes[b].cost) return s->nodes[a].cost>s->nodes[b].cost;
+    return a<b;
+}
+static void attack_astar_swap(struct AttackRouteSearch *s, int a, int b)
+{
+    int n=s->heap[a]; s->heap[a]=s->heap[b]; s->heap[b]=n;
+    s->nodes[s->heap[a]].heap_index=a; s->nodes[s->heap[b]].heap_index=b;
+}
+static void attack_astar_push(struct AttackRouteSearch *s, int n)
+{
+    int i=s->nodes[n].heap_index;
+    if (i<0) { i=s->count++; s->heap[i]=n; s->nodes[n].heap_index=i; }
+    while (i>0 && attack_astar_less(s,s->heap[i],s->heap[(i-1)/2])) {
+        attack_astar_swap(s,i,(i-1)/2); i=(i-1)/2;
+    }
+}
+static int attack_astar_pop(struct AttackRouteSearch *s)
+{
+    int n=s->heap[0]; --s->count;
+    s->nodes[n].heap_index=-2;
+    if (s->count>0) {
+        s->heap[0]=s->heap[s->count]; s->nodes[s->heap[0]].heap_index=0;
+        int i=0;
+        while (2*i+1<s->count) {
+            int j=2*i+1;
+            if (j+1<s->count && attack_astar_less(s,s->heap[j+1],s->heap[j])) ++j;
+            if (!attack_astar_less(s,s->heap[j],s->heap[i])) break;
+            attack_astar_swap(s,i,j); i=j;
+        }
+    }
+    return n;
+}
+static int attack_astar_cell(PlayerNumber owner, PlayerNumber enemy, int x, int y,
+    TbBool water, TbBool lava, TbBool walls)
+{
+    const struct SlabMap *slb=get_slabmap_block(x,y);
+    const struct SlabConfigStats *st=get_slab_stats(slb);
+    PlayerNumber land=slabmap_owner(slb);
+    if (slab_kind_is_liquid(slb->kind)) {
+        if (land!=owner && land!=game.neutral_player_num) return ARC_Blocked;
+        return (slb->kind==SlbT_WATER ? water : lava) ? ARC_Bridge : ARC_Blocked;
+    }
+    if (slab_kind_is_indestructible(slb->kind) || flag_is_set(st->block_flags,SlbAtFlg_Valuable)) return ARC_Blocked;
+    if (attack_route_owned_land(owner,slab_subtile_center(x),slab_subtile_center(y))) return ARC_Own;
+    if (land!=owner && land!=game.neutral_player_num && players_are_mutual_allies(owner,land))
+        return attack_route_owned_land(land,slab_subtile_center(x),slab_subtile_center(y)) ? ARC_Ally : ARC_Blocked;
+    if (land==enemy && st->category==SlbAtCtg_FortifiedWall) return walls ? ARC_Wall : ARC_Blocked;
+    if (land!=owner && land!=game.neutral_player_num) return ARC_Blocked;
+    if (st->is_diggable && (!flag_is_set(st->block_flags,SlbAtFlg_Filled)||land==owner)) return ARC_Dig;
+    if (!flag_is_set(st->block_flags,SlbAtFlg_Blocking) && st->is_safe_land) return ARC_Claim;
+    return ARC_Blocked;
+}
+/* Return first action on the least-cost route, or an already owned staging
+ * position. Replan after a physical action completes or the pending step becomes invalid; no persistent
+ * route cache can survive a load, a changed tile, or a changed alliance. */
+static TbBool attack_astar_plan(struct Computer2 *comp, struct ComputerTask *ctask,
+    struct Coord3d *next, int *kind)
+{
+    struct AttackRouteSearch s={0};
+    const PlayerNumber owner=comp->dungeon->owner, enemy=ctask->dig_somewhere.target_plyr_idx;
+    s.w=game.map_tiles_x; s.h=game.map_tiles_y;
+    if (s.w<=0 || s.h<=0 || s.w>INT_MAX/s.h/32) return false;
+    const int size=s.w*s.h;
+    struct Coord3d start=ctask->dig_somewhere.startpos;
+    if (!attack_route_owned_land(owner,start.x.stl.num,start.y.stl.num)) start=ctask->dig.pos_begin;
+    if (!attack_route_owned_land(owner,start.x.stl.num,start.y.stl.num)) return false;
+    const int origin=subtile_slab(start.y.stl.num)*s.w+subtile_slab(start.x.stl.num);
+    if (origin<0 || origin>=size) return false;
+    s.nodes=calloc(size,sizeof(*s.nodes)); s.heap=malloc(size*sizeof(*s.heap));
+    TbBool success=false;
+    if (!s.nodes || !s.heap) goto done;
+    const TbBool water=computer_check_room_of_role_available(comp,RoRoF_PassWater)==IAvail_Now;
+    const TbBool lava=computer_check_room_of_role_available(comp,RoRoF_PassLava)==IAvail_Now;
+    const TbBool walls=computer_able_to_use_power(comp,PwrK_DESTRWALLS,1,1);
+    s.minx=s.w; s.miny=s.h; s.maxx=-1; s.maxy=-1;
+    for (int n=0;n<size;++n) {
+        struct AttackRouteNode *v=&s.nodes[n];
+        int x=n%s.w,y=n/s.w;
+        v->cost=INT_MAX; v->parent=-1; v->heap_index=-1;
+        v->kind=attack_astar_cell(owner,enemy,x,y,water,lava,walls);
+        if (v->kind==ARC_Blocked || (v->kind==ARC_Ally && !computer_attack_staging_land(owner,slab_subtile_center(x),slab_subtile_center(y)))) continue;
+        for (int d=0;d<SMALL_AROUND_LENGTH;++d) {
+            int nx=x+small_around[d].delta_x, ny=y+small_around[d].delta_y;
+            if (nx<0||ny<0||nx>=s.w||ny>=s.h) continue;
+            const struct SlabMap *slb=get_slabmap_block(nx,ny);
+            if (slabmap_owner(slb)!=enemy) continue;
+            if (!attack_route_owned_land(enemy,slab_subtile_center(nx),slab_subtile_center(ny)) && !slab_kind_is_door(slb->kind)) continue;
+            v->goal=1;
+            if (x<s.minx) s.minx=x; if (x>s.maxx) s.maxx=x;
+            if (y<s.miny) s.miny=y; if (y>s.maxy) s.maxy=y;
+            break;
+        }
+    }
+    if (s.maxx<0 || s.nodes[origin].kind!=ARC_Own) goto done;
+    static const int weights[]={0,1,1,2,4,6,10};
+    s.nodes[origin].cost=0; attack_astar_push(&s,origin);
+    while (s.count>0) {
+        int n=attack_astar_pop(&s), x=n%s.w,y=n/s.w;
+        if (s.nodes[n].goal) {
+            int action=n;
+            /* Backtrack; earliest unfinished tile wins. If every tile is
+             * traversable, action remains the final owned staging slab. */
+            for (int p=n;p!=origin;p=s.nodes[p].parent) {
+                if (s.nodes[p].kind>=ARC_Claim) action=p;
+            }
+            *next=start;
+            next->x.val=subtile_coord_center(slab_subtile_center(action%s.w));
+            next->y.val=subtile_coord_center(slab_subtile_center(action/s.w));
+            *kind=s.nodes[action].kind; success=true; break;
+        }
+        for (int d=0;d<SMALL_AROUND_LENGTH;++d) {
+            int nx=x+small_around[d].delta_x,ny=y+small_around[d].delta_y;
+            if (nx<0||ny<0||nx>=s.w||ny>=s.h) continue;
+            int m=ny*s.w+nx; struct AttackRouteNode *v=&s.nodes[m];
+            if (v->kind==ARC_Blocked || v->heap_index==-2) continue;
+            if (v->kind>=ARC_Claim && s.nodes[n].kind<=ARC_Ally) {
+                // An existing predecessor must be actual own safe land, or the
+                // proposed construction tile must touch other actual own land.
+                // Future claim/dig/bridge/wall cells will be safe after execution.
+                if (!slab_by_players_land(owner,nx,ny)) continue;
+            }
+            int g=s.nodes[n].cost+weights[v->kind];
+            if (g>=v->cost) continue;
+            v->cost=g; v->parent=n; attack_astar_push(&s,m);
+        }
+    }
+done:
+    free(s.heap); free(s.nodes); return success;
+}
+
+/** Execute a planned attack route one physical operation at a time. */
 long task_dig_to_attack(struct Computer2 *comp, struct ComputerTask *ctask)
 {
-    PlayerNumber owner = comp->dungeon->owner;
-    if (!players_are_enemies(owner, ctask->dig_somewhere.target_plyr_idx))
-        return fail_attack_route(comp, ctask);
-    // Reuse the existing timestamp as the last *physical* progress time.
-    // starting_position is otherwise unused by this task type.
-    if (ctask->dig.pos_next.x.val > 0)
-    {
-        struct Coord3d *next = &ctask->dig.pos_next;
-        if (attack_route_owned_land(owner, next->x.stl.num, next->y.stl.num))
-        {
-            if (next->x.val != ctask->starting_position.x.val || next->y.val != ctask->starting_position.y.val)
-            {
-                ctask->starting_position = *next;
-                ctask->created_turn = get_gameturn();
-                if (flag_is_set(ctask->flags, ComTsk_AddTrapLocation))
-                {
-                    add_to_trap_locations(comp, next);
-                    if (++ctask->lastrun_turn > 5) clear_flag(ctask->flags, ComTsk_AddTrapLocation);
+    PlayerNumber owner=comp->dungeon->owner, enemy=ctask->dig_somewhere.target_plyr_idx;
+    if (!players_are_enemies(owner,enemy)) return fail_attack_route(comp,ctask);
+    struct Coord3d *next=&ctask->dig.pos_next;
+    if (next->x.val>0) {
+        MapSubtlCoord x=next->x.stl.num,y=next->y.stl.num;
+        if (!subtile_has_slab(x,y)) return fail_attack_route(comp,ctask);
+        if (attack_route_owned_land(owner,x,y)) {
+            ctask->dig.pos_begin=*next;
+            ctask->created_turn=get_gameturn();
+            if (flag_is_set(ctask->flags,ComTsk_AddTrapLocation)) {
+                add_to_trap_locations(comp,next);
+                if (++ctask->lastrun_turn>5) clear_flag(ctask->flags,ComTsk_AddTrapLocation);
+            }
+            next->x.val=next->y.val=0;
+        } else {
+            if ((GameTurnDelta)(get_gameturn()-ctask->created_turn)>COMPUTER_DIG_ROOM_TIMEOUT)
+                return fail_attack_route(comp,ctask);
+            const struct SlabMap *slb=get_slabmap_for_subtile(x,y);
+            const struct SlabConfigStats *st=get_slab_stats(slb);
+            PlayerNumber land=slabmap_owner(slb);
+            if (land!=owner && land!=game.neutral_player_num && players_are_mutual_allies(owner,land)) {
+                // An ally built/claimed this slab. Replan without claiming it.
+                next->x.val=next->y.val=0;
+            } else if (!slab_by_players_land(owner,subtile_slab(x),subtile_slab(y))) {
+                next->x.val=next->y.val=0; // supporting land lost; replan
+            } else if (slab_kind_is_liquid(slb->kind)) {
+                ctask->ottype=CTT_DigToAttack; ctask->ttype=CTT_WaitForBridge;
+                return CTaskRet_Unk4;
+            } else if (land==enemy && st->category==SlbAtCtg_FortifiedWall && !slab_kind_is_indestructible(slb->kind)) {
+                if (comp->tasks_did>0) attack_route_try_wall(comp,x,y);
+                return CTaskRet_Unk4;
+            } else if (land!=owner && land!=game.neutral_player_num) {
+                next->x.val=next->y.val=0; // enemy changed the frontier; recompute
+            } else if (slab_kind_is_indestructible(slb->kind) || flag_is_set(st->block_flags,SlbAtFlg_Valuable)) {
+                next->x.val=next->y.val=0;
+            } else {
+                if (st->is_diggable && (!flag_is_set(st->block_flags,SlbAtFlg_Filled)||land==owner)) {
+                    if (comp->tasks_did>0 && find_from_task_list(owner,get_subtile_number(x,y))<0)
+                        try_game_action(comp,owner,GA_MarkDig,0,x,y,1,1);
+                } else if (flag_is_set(st->block_flags,SlbAtFlg_Blocking) || !st->is_safe_land) {
+                    next->x.val=next->y.val=0;
                 }
+                if (next->x.val>0) return CTaskRet_Unk4; // wait for actual imp claim
             }
-            if (attack_route_has_frontier(ctask, next, owner)) return complete_attack_route(comp, ctask, next);
-        }
-        else
-        {
-            if ((GameTurnDelta)(get_gameturn() - ctask->created_turn) > COMPUTER_DIG_ROOM_TIMEOUT ||
-                attack_route_hug_blocked(next->x.stl.num, next->y.stl.num, owner))
-                return fail_attack_route(comp, ctask);
-            const struct SlabMap *slb = get_slabmap_for_subtile(next->x.stl.num, next->y.stl.num);
-            if (slab_kind_is_liquid(slb->kind))
-            {
-                ctask->ottype = CTT_DigToAttack;
-                ctask->ttype = CTT_WaitForBridge;
-                ctask->created_turn = get_gameturn();
-            }
-            return CTaskRet_Unk4;
         }
     }
-    if (attack_route_has_frontier(ctask, &ctask->dig.pos_begin, owner))
-        return complete_attack_route(comp, ctask, &ctask->dig.pos_begin);
-    if ((GameTurnDelta)(get_gameturn() - ctask->created_turn) > COMPUTER_DIG_ROOM_TIMEOUT)
-        return fail_attack_route(comp, ctask);
-    ToolDigResult dig_result = tool_dig_to_pos2(comp, &ctask->dig, false, ToolDig_AttackRoute | ToolDig_AllowLiquidWBridge);
-    switch (dig_result)
-    {
-        case TDR_ReachedDestination:
-            if (attack_route_has_frontier(ctask, &ctask->dig.pos_next, owner))
-                return complete_attack_route(comp, ctask, &ctask->dig.pos_next);
-            return fail_attack_route(comp, ctask);
-        case TDR_DigSlab:
-            return CTaskRet_Unk0;
-        case TDR_BuildBridgeOnSlab:
-            ctask->ottype = ctask->ttype;
-            ctask->ttype = CTT_WaitForBridge;
-            ctask->created_turn = get_gameturn(); // bridge-specific timeout starts now
-            return CTaskRet_Unk4;
-        default:
-            return fail_attack_route(comp, ctask);
+    if (comp->tasks_did<=0) return CTaskRet_Unk4;
+    int kind; struct Coord3d step;
+    if (!attack_astar_plan(comp,ctask,&step,&kind)) return fail_attack_route(comp,ctask);
+    if (kind==ARC_Own || kind==ARC_Ally) {
+        if (attack_route_has_frontier(ctask,&step,owner)) return complete_attack_route(comp,ctask,&step);
+        return fail_attack_route(comp,ctask);
     }
+    *next=step; ctask->created_turn=get_gameturn();
+    if (kind==ARC_Bridge) {
+        ctask->ottype=CTT_DigToAttack; ctask->ttype=CTT_WaitForBridge;
+    } else if (kind==ARC_Wall) {
+        attack_route_try_wall(comp,next->x.stl.num,next->y.stl.num);
+    } else if (kind==ARC_Dig && find_from_task_list(owner,get_subtile_number(next->x.stl.num,next->y.stl.num))<0) {
+        try_game_action(comp,owner,GA_MarkDig,0,next->x.stl.num,next->y.stl.num,1,1);
+    }
+    return CTaskRet_Unk4;
 }
 
 long count_creatures_at_call_to_arms(struct Computer2 *comp)
@@ -3066,7 +3239,7 @@ long task_pickup_for_attack(struct Computer2 *comp, struct ComputerTask *ctask)
         remove_task(comp, ctask);
         return CTaskRet_Unk0;
     }
-    if (!xy_walkable(ctask->pickup_for_attack.target_pos.x.stl.num, ctask->pickup_for_attack.target_pos.y.stl.num, comp->dungeon->owner))
+    if (!computer_attack_staging_land(comp->dungeon->owner,ctask->pickup_for_attack.target_pos.x.stl.num,ctask->pickup_for_attack.target_pos.y.stl.num))
     {
         return CTaskRet_Unk4;
     }
@@ -3629,8 +3802,14 @@ long task_wait_for_bridge(struct Computer2 *comp, struct ComputerTask *ctask)
         const struct SlabMap *slb = get_slabmap_for_subtile(sx, sy);
         if (!slab_kind_is_liquid(slb->kind))
         {
-            if (!attack_route_owned_land(plyr_idx, sx, sy))
+            if (!attack_route_owned_land(plyr_idx, sx, sy)) {
+                if (players_are_mutual_allies(plyr_idx, slabmap_owner(slb))) {
+                    ctask->dig.pos_next.x.val = ctask->dig.pos_next.y.val = 0;
+                    ctask->ttype = CTT_DigToAttack;
+                    return CTaskRet_Unk4;
+                }
                 return fail_attack_route(comp, ctask);
+            }
             ctask->dig.pos_begin = ctask->dig.pos_next;
             ctask->ttype = CTT_DigToAttack;
             ctask->created_turn = get_gameturn();

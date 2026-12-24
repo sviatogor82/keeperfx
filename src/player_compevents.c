@@ -712,7 +712,7 @@ long computer_event_rebuild_room(struct Computer2* comp, struct ComputerEvent* c
 long computer_event_save_tortured(struct Computer2* comp, struct ComputerEvent* cevent)
 {
     struct Dungeon* dungeon = comp->dungeon;
-    int health_permil = (cevent->primary_parameter * 10);
+    int health_permil = 500; // Custom: rescue tortured prisoners at 50% HP.
     // Do not check for PwrK_HAND here; this would prevent the computer from taking other actions without it!
     // Do we have a prison to put the unit back into?
     struct Room* destroom = NULL;

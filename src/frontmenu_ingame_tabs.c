@@ -2530,11 +2530,13 @@ void gui_area_player_creature_info(struct GuiButton *gbtn)
             draw_gui_panel_sprite_rmleft_player(gbtn->scr_pos_x, gbtn->scr_pos_y, ps_units_per_px, spr_idx, 44, plyr_idx);
         }
         char text[32];
+        // Text is centered: two leading spaces move the numbers right by one space width.
+        const char* padding = flag_is_set(player->allocflags, PlaF_CompCtrl) ? "  " : "";
         if (game.conf.rules[plyr_idx].game.display_portal_limit == true)
         {
-            snprintf(text, sizeof(text), "%u/%d", dungeon->num_active_creatrs, dungeon->max_creatures_attracted);
+            snprintf(text, sizeof(text), "%s%u/%d", padding, dungeon->num_active_creatrs, dungeon->max_creatures_attracted);
         } else {
-            snprintf(text, sizeof(text), "%u", dungeon->num_active_creatrs);
+            snprintf(text, sizeof(text), "%s%u", padding, dungeon->num_active_creatrs);
         }
         draw_button_string(gbtn, 80, text);
     }

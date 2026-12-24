@@ -1412,7 +1412,8 @@ void computer_check_events(struct Computer2 *comp)
         case 2:
         case 3:
         case 4:
-            if ((long)get_gameturn() < (cevent->last_test_gameturn + cevent->test_interval)) {
+            if ((long)get_gameturn() < (cevent->last_test_gameturn +
+                    (cevent->mevent_kind == EvKind_TorturedHurt ? 200 : cevent->test_interval))) {
                 break;
             }
             {
