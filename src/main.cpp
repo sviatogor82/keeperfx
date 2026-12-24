@@ -1530,6 +1530,7 @@ TbBool toggle_computer_player(PlayerNumber plyr_idx)
 
 void reinit_level_after_load(void)
 {
+    reset_computer_research_recheck();
     reset_mass_hand_queue();
     struct PlayerInfo *player;
     int i;
@@ -1627,6 +1628,7 @@ void clear_things_and_persons_data(void)
 
 void clear_computer(void)
 {
+    reset_computer_research_recheck();
     long i;
     SYNCDBG(8,"Starting");
     for (i=0; i < COMPUTER_TASKS_COUNT; i++)

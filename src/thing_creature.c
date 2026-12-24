@@ -5990,6 +5990,17 @@ long player_list_creature_filter_needs_to_be_placed_in_room_for_job(const struct
         }
     }
 
+    CreatureJob pair_job;
+    if (computer_research_training_reassignment(comp, thing, &pair_job))
+    {
+        if (pair_job != Job_NULL)
+        {
+            param->secondary_number = pair_job;
+            return INT32_MAX;
+        }
+        return -1;
+    }
+
     TbBool force_state_reset = false;
     // Creatures may have primary jobs other than training, or selected when there was no possibility to train
     // Make sure they are re-assigned sometimes

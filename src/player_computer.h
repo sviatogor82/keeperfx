@@ -175,7 +175,7 @@ enum CompTaskFlags {
     ComTsk_Unkn0008 = 0x0008,
     ComTsk_Unkn0010 = 0x0010,
     ComTsk_Unkn0020 = 0x0020,
-    ComTsk_Unkn0040 = 0x0040,
+    ComTsk_UseEvaluatedRoom = 0x0040, /**< Training/research reassignment uses room_idx2, not the fixed room. */
     ComTsk_Urgent = 0x0080,
 };
 
@@ -505,6 +505,8 @@ void computer_check_events(struct Computer2 *comp);
 TbBool process_checks(struct Computer2 *comp);
 GoldAmount get_computer_money_less_cost(const struct Computer2 *comp);
 GoldAmount get_dungeon_money_less_cost(const struct Dungeon *dungeon);
+void reset_computer_research_recheck(void);
+TbBool computer_research_training_reassignment(const struct Computer2 *comp, const struct Thing *thing, CreatureJob *next_job);
 TbBool creature_could_be_placed_in_better_room(const struct Computer2 *comp, const struct Thing *thing);
 CreatureJob get_job_to_place_creature_in_room(const struct Computer2 *comp, const struct Thing *thing);
 long xy_walkable(MapSubtlCoord stl_x, MapSubtlCoord stl_y, long plyr_idx);

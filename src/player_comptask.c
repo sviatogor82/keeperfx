@@ -759,6 +759,214 @@ TbBool computer_force_dump_specific_held_thing(struct Computer2 *comp, struct Th
     return true;
 }
 
+/* Custom 1.14: only experienced, explicitly specialised researchers can
+ * reconsider the Training/Research pair. Keep the original scheduler, job
+ * priorities and dungeon demand; do not change unrelated job selection. */
+#define RESEARCH_RECHECK_TURNS 600
+#define RESEARCH_REDROP_TURNS 1200
+#define RESEARCH_SWITCH_PERCENT 110
+
+struct ResearchRecheck {
+    GameTurn turn;
+    int32_t creation_turn;
+    ThingModel model;
+    PlayerNumber owner;
+    TbBool valid;
+};
+
+/* A throttle only, not a reservation or part of the save format. The actual
+ * redrop protection uses the saved CreatureControl::dropped_turn. */
+static struct ResearchRecheck research_recheck[THINGS_COUNT];
+
+void reset_computer_research_recheck(void)
+{
+    memset(research_recheck, 0, sizeof(research_recheck));
+}
+
+static TbBool is_experienced_researcher(const struct Thing *thing)
+{
+    const struct CreatureControl *cctrl = creature_control_get_from_thing(thing);
+    const struct CreatureModelConfig *crconf = creature_stats_get_from_thing(thing);
+    return (cctrl->exp_level >= 4) && ((crconf->job_primary | crconf->job_secondary) & Job_RESEARCH);
+}
+
+static CreatureJob research_training_room_job(const struct Room *room)
+{
+    if (!room_exists(room))
+        return Job_NULL;
+    RoomRole role = get_room_roles(room->kind);
+    if (role & RoRoF_CrTrainExp)
+        return Job_TRAIN;
+    if (role & RoRoF_Research)
+        return Job_RESEARCH;
+    return Job_NULL;
+}
+
+/* Workers already en route or falling into a room have not yet incremented
+ * used_capacity. Count those reservations for this decision, once per worker. */
+static void count_pending_research_training(const struct Dungeon *dungeon, const struct Thing *candidate, int pending[ROOMS_COUNT])
+{
+    ThingIndex idx = dungeon->creatr_list_start;
+    for (unsigned long n = 0; idx != 0 && n < CREATURES_COUNT; ++n)
+    {
+        const struct Thing *other = thing_get(idx);
+        if (thing_is_invalid(other))
+            break;
+        const struct CreatureControl *ctrl = creature_control_get_from_thing(other);
+        if (creature_control_invalid(ctrl))
+            break;
+        idx = ctrl->players_next_creature_idx;
+        if (other == candidate || other->owner != dungeon->owner ||
+            (ctrl->creature_control_flags & CCFlg_IsInRoomList) || thing_is_picked_up(other))
+            continue;
+        CrtrStateId state = get_creature_state_besides_interruptions(other);
+        const struct Room *room;
+        CreatureJob job;
+        if (state == CrSt_CreatureBeingDropped)
+        {
+            room = get_room_thing_is_on(other);
+            job = research_training_room_job(room);
+        }
+        else if (state == CrSt_AtTrainingRoom || state == CrSt_AtResearchRoom)
+        {
+            job = (state == CrSt_AtTrainingRoom) ? Job_TRAIN : Job_RESEARCH;
+            room = room_get(ctrl->target_room_id);
+            if (!room_exists(room) || research_training_room_job(room) != job)
+            {
+                struct Coord3d destination = ctrl->moveto_pos;
+                room = get_room_at_pos(&destination);
+            }
+            if (!room_exists(room) || research_training_room_job(room) != job)
+                room = get_room_thing_is_on(other);
+        }
+        else
+            continue;
+        if (job != Job_NULL && room_exists(room) && room->owner == dungeon->owner &&
+            research_training_room_job(room) == job && room->index < ROOMS_COUNT)
+            pending[room->index] += get_required_room_capacity_for_job(job, other->model);
+    }
+}
+
+/* Same vanilla score, but credit the candidate's existing slot when scoring
+ * its current room, and subtract pending workers from both room types. */
+static long research_training_score(const struct Computer2 *comp, const struct Thing *thing,
+    CreatureJob job, const struct Room *current, const int pending[ROOMS_COUNT], struct Room **target)
+{
+    const struct Dungeon *dungeon = comp->dungeon;
+    RoomRole role = get_room_role_for_job(job);
+    long need = worker_needed_in_dungeons_room_role(dungeon, role);
+    *target = INVALID_ROOM;
+    if (need <= 0)
+        return -1;
+    if (current == NULL && !creature_can_do_job_for_player(thing, dungeon->owner, job, JobChk_None))
+        return -1;
+    /* The normal job check requires a free slot, even for an existing worker.
+     * For the current job check its callback and restrictions without that
+     * additional-slot requirement. */
+    if (current != NULL)
+    {
+        const struct CreatureJobConfig *cfg = get_config_for_job(job);
+        if (current->owner != dungeon->owner || creature_will_reject_job(thing, job) ||
+            (creature_under_spell_effect(thing, CSAfF_Chicken) && !(get_flags_for_job(job) & JoKF_AllowChickenized)) ||
+            creature_job_player_check_func_list[cfg->func_plyr_check_idx] == NULL ||
+            !creature_job_player_check_func_list[cfg->func_plyr_check_idx](thing, dungeon->owner, job))
+            return -1;
+    }
+    long spare = 0;
+    long best_spare = 0;
+    long required = get_required_room_capacity_for_job(job, thing->model);
+    for (RoomKind kind = 0; kind < game.conf.slab_conf.room_types_count; ++kind)
+    {
+        if (!room_role_matches(kind, role))
+            continue;
+        RoomIndex idx = dungeon->room_list_start[kind];
+        for (unsigned long n = 0; idx != 0 && n < ROOMS_COUNT; ++n)
+        {
+            struct Room *room = room_get(idx);
+            if (!room_exists(room) || room->index >= ROOMS_COUNT)
+                break;
+            idx = room->next_of_owner;
+            if (room->owner != dungeon->owner)
+                continue;
+            long available = (long)room->total_capacity - room->used_capacity - pending[room->index];
+            if (room == current)
+                available += required;
+            if (available > 0)
+                spare += available;
+            if (current == NULL && available >= max(required, 1) && available > best_spare)
+            {
+                best_spare = available;
+                *target = room;
+            }
+        }
+    }
+    long efficiency;
+    if (current != NULL)
+        efficiency = current->efficiency;
+    else
+    {
+        if (!room_exists(*target) || any_worker_will_go_postal_on_creature_in_room(*target, thing))
+            return -1;
+        efficiency = (*target)->efficiency;
+    }
+    long work = max(compute_creature_work_value_for_room_role(thing, role, efficiency) / 256, 1);
+    long weight = (job == Job_TRAIN) ? move_to_best_job[0].priority : move_to_best_job[1].priority;
+    return (LbSqrL(spare) + need * need + work) * weight;
+}
+
+/* Returns true when the pair is handled (including a decision to stay).
+ * Returns false for every vanilla case, including a job which cannot continue.
+ * Called after the existing emergency/needs checks and only by the AI filter. */
+TbBool computer_research_training_reassignment(const struct Computer2 *comp, const struct Thing *thing, CreatureJob *next_job)
+{
+    *next_job = Job_NULL;
+    if (!is_experienced_researcher(thing) || creature_is_leaving_and_cannot_be_stopped(thing))
+        return false;
+    const struct CreatureControl *ctrl = creature_control_get_from_thing(thing);
+    const struct Room *current = get_room_creature_works_in(thing);
+    CreatureJob job = research_training_room_job(current);
+    if (job == Job_NULL || current->owner != comp->dungeon->owner ||
+        !(ctrl->creature_control_flags & CCFlg_IsInRoomList))
+        return false;
+    /* A completed research program or a training limit/evolution restriction
+     * must not be hidden behind either timer. Normal engine logic takes over. */
+    RoomRole role = get_room_role_for_job(job);
+    const struct CreatureJobConfig *cfg = get_config_for_job(job);
+    if (worker_needed_in_dungeons_room_role(comp->dungeon, role) <= 0 ||
+        creature_will_reject_job(thing, job) ||
+        creature_job_player_check_func_list[cfg->func_plyr_check_idx] == NULL ||
+        !creature_job_player_check_func_list[cfg->func_plyr_check_idx](thing, comp->dungeon->owner, job))
+        return false;
+    GameTurn now = get_gameturn();
+    if (ctrl->dropped_turn != 0 && now - ctrl->dropped_turn < RESEARCH_REDROP_TURNS)
+        return true;
+    if (thing->index >= THINGS_COUNT)
+        return true;
+    struct ResearchRecheck *check = &research_recheck[thing->index];
+    if (check->valid && check->creation_turn == thing->creation_turn && check->model == thing->model &&
+        check->owner == thing->owner && now - check->turn < RESEARCH_RECHECK_TURNS)
+        return true;
+    check->valid = true;
+    check->creation_turn = thing->creation_turn;
+    check->model = thing->model;
+    check->owner = thing->owner;
+    check->turn = now;
+    int pending[ROOMS_COUNT] = {0};
+    count_pending_research_training(comp->dungeon, thing, pending);
+    struct Room *unused, *target;
+    long current_score = research_training_score(comp, thing, job, current, pending, &unused);
+    if (current_score < 0)
+        return false;
+    CreatureJob other = (job == Job_TRAIN) ? Job_RESEARCH : Job_TRAIN;
+    long other_score = research_training_score(comp, thing, other, NULL, pending, &target);
+    if (other_score > current_score && (int64_t)other_score * 100 >= (int64_t)current_score * RESEARCH_SWITCH_PERCENT)
+        *next_job = other;
+    SYNCDBG(9,"Research/training review for %s index %d owner %d: current %s %ld, other %s %ld, switch %s",
+        thing_model_name(thing), (int)thing->index, (int)thing->owner, creature_job_code_name(job), current_score,
+        creature_job_code_name(other), other_score, creature_job_code_name(*next_job));
+    return true;
+}
+
 TbBool creature_could_be_placed_in_better_room(const struct Computer2 *comp, const struct Thing *thing)
 {
     const struct Dungeon *dungeon;
@@ -894,7 +1102,17 @@ CreatureJob find_creature_to_be_placed_in_room_for_job(struct Computer2 *comp, s
         }
         return Job_NULL;
     }
-    room = get_room_of_given_role_for_thing(thing, dungeon, get_room_role_for_job(param.secondary_number), 1);
+    CreatureJob current_job = research_training_room_job(get_room_creature_works_in(thing));
+    if (is_experienced_researcher(thing) && current_job != Job_NULL &&
+        (param.secondary_number == Job_TRAIN || param.secondary_number == Job_RESEARCH) && current_job != param.secondary_number)
+    {
+        int pending[ROOMS_COUNT] = {0};
+        count_pending_research_training(dungeon, thing, pending);
+        if (research_training_score(comp, thing, param.secondary_number, NULL, pending, &room) < 0)
+            return Job_NULL;
+    }
+    else
+        room = get_room_of_given_role_for_thing(thing, dungeon, get_room_role_for_job(param.secondary_number), 1);
     if (room_is_invalid(room))
         return Job_NULL;
     *roomp = room;
@@ -2712,9 +2930,26 @@ long task_move_creature_to_room(struct Computer2 *comp, struct ComputerTask *cta
     {
         // 2nd phase - we have specific creature and specific room index, and creature is picked up already
         SYNCDBG(9,"Starting player %d drop",(int)dungeon->owner);
-        if (room_is_invalid(room))
+        TbBool use_evaluated_room = (ctask->flags & ComTsk_UseEvaluatedRoom) != 0;
+        if (use_evaluated_room || room_is_invalid(room))
         {
             room = room_get(ctask->move_to_room.room_idx2);
+        }
+        if (use_evaluated_room && thing_is_creature(thing))
+        {
+            CreatureJob selected = research_training_room_job(room);
+            int pending[ROOMS_COUNT] = {0};
+            count_pending_research_training(dungeon, thing, pending);
+            if (selected == Job_NULL || room->owner != dungeon->owner || room->index >= ROOMS_COUNT ||
+                worker_needed_in_dungeons_room_role(dungeon, get_room_role_for_job(selected)) <= 0 ||
+                !creature_can_do_job_for_player(thing, dungeon->owner, selected, JobChk_None) ||
+                (long)room->total_capacity - room->used_capacity - pending[room->index] < max(get_required_room_capacity_for_job(selected, thing->model), 1) ||
+                any_worker_will_go_postal_on_creature_in_room(room, thing))
+            {
+                computer_force_dump_held_things_on_map(comp, &dungeon->essential_pos);
+                remove_task(comp, ctask);
+                return CTaskRet_Unk0;
+            }
         }
         if (thing_is_creature(thing) && room_exists(room))
         {
@@ -2727,7 +2962,7 @@ long task_move_creature_to_room(struct Computer2 *comp, struct ComputerTask *cta
                 if (!creature_job_player_check_func_list[jobcfg->func_plyr_check_idx](thing, dungeon->owner, jobpref))
                 {
                     SYNCDBG(13, "Cannot assign %s for %s index %d owner %d; check callback failed", creature_job_code_name(jobpref), thing_model_name(thing), (int)thing->index, (int)thing->owner);
-                    if (computer_dump_held_things_on_map(comp, thing, &pos, CrSt_Unused) > 0)
+                    if (!use_evaluated_room && computer_dump_held_things_on_map(comp, thing, &pos, CrSt_Unused) > 0)
                     {
                         return CTaskRet_Unk2;
                     }
@@ -2735,6 +2970,11 @@ long task_move_creature_to_room(struct Computer2 *comp, struct ComputerTask *cta
                 if (get_drop_position_for_creature_job_in_room(&pos, room, jobpref, thing))
                 {
                     if (computer_dump_held_things_on_map(comp, thing, &pos, CrSt_Unused) > 0) {
+                        if (use_evaluated_room)
+                        {
+                            creature_control_get_from_thing(thing)->dropped_turn = get_gameturn();
+                            clear_flag(ctask->flags, ComTsk_UseEvaluatedRoom);
+                        }
                         return CTaskRet_Unk2;
                     }
                 }
@@ -2764,6 +3004,11 @@ long task_move_creature_to_room(struct Computer2 *comp, struct ComputerTask *cta
         //TODO CREATURE_AI try to make sure the creature will do proper activity in the room
         //     ie. select a room tile which is far from CTA and enemies
         ctask->move_to_room.room_idx2 = room->index;
+        clear_flag(ctask->flags, ComTsk_UseEvaluatedRoom);
+        CreatureJob current_job = research_training_room_job(get_room_creature_works_in(thing));
+        if (is_experienced_researcher(thing) && current_job != Job_NULL && current_job != jobpref &&
+            (jobpref == Job_TRAIN || jobpref == Job_RESEARCH))
+            set_flag(ctask->flags, ComTsk_UseEvaluatedRoom);
         if (get_drop_position_for_creature_job_in_room(&pos, room, jobpref, thing))
         {
             if (computer_place_thing_in_power_hand(comp, thing, &pos)) {
