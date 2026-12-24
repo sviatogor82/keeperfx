@@ -1422,6 +1422,33 @@ TbBool process_checks(struct Computer2 *comp)
     return true;
 }
 
+/* A process may deliberately wait for its separate ComputerTask (e.g.
+ * attack tunnelling). Do not invoke its completion callback or cancel it
+ * merely because its placeholder process callback returns Fail. */
+static TbBool process_has_active_task(const struct Computer2 *comp, int process_idx)
+{
+    int idx = comp->task_idx;
+    for (int n = 0; idx > 0 && idx < COMPUTER_TASKS_COUNT && n < COMPUTER_TASKS_COUNT; ++n)
+    {
+        const struct ComputerTask *task = &game.computer_task[idx];
+        if (flag_is_set(task->flags, ComTsk_Unkn0001) && task->cproc_idx == process_idx)
+            return true;
+        idx = task->next_task;
+    }
+    return false;
+}
+
+static void select_next_computer_process(struct Computer2 *comp)
+{
+    comp->ongoing_process = 0;
+    comp->task_state = CTaskSt_Select;
+}
+
+static TbBool computer_process_is_terminal(const struct ComputerProcess *cproc)
+{
+    return any_flag_is_set(cproc->flags, (ComProc_Unkn0001 | ComProc_ListEnd | ComProc_Unkn0004 | ComProc_Unkn0008));
+}
+
 TbBool process_processes_and_task(struct Computer2 *comp)
 {
   SYNCDBG(17,"Starting");
@@ -1446,23 +1473,47 @@ TbBool process_processes_and_task(struct Computer2 *comp)
         break;
     case CTaskSt_Perform:
     {
-        if ((comp->ongoing_process > 0) && (comp->ongoing_process <= COMPUTER_PROCESSES_COUNT))
+        // A saved game may already contain an exhausted process still marked
+        // as Perform. Recover before calling it, without touching its tasks.
+        int idx = comp->ongoing_process;
+        struct ComputerProcess *cproc = NULL;
+        if (idx >= 0 && idx < COMPUTER_PROCESSES_COUNT)
         {
-            Comp_Process_Func callback = NULL;
-            struct ComputerProcess* cproc = get_computer_process(comp, comp->ongoing_process);
-            if (cproc != NULL) {
-                callback = computer_process_func_list[cproc->func_task];
-                SYNCDBG(7,"Performing process \"%s\"",cproc->name);
-            } else {
-                ERRORLOG("Invalid computer process %d referenced",(int)comp->ongoing_process);
+            for (int n = 0; n <= idx; ++n)
+            {
+                if (flag_is_set(comp->processes[n].flags, ComProc_ListEnd))
+                    break;
+                if (n == idx)
+                    cproc = &comp->processes[n];
             }
-            if (callback != NULL) {
-                callback(comp,cproc);
-            }
-        } else
+        }
+        if (cproc == NULL || computer_process_is_terminal(cproc))
         {
-            ERRORLOG("No Process %d for a computer player",(int)comp->ongoing_process);
-            comp->task_state = CTaskSt_Wait;
+            select_next_computer_process(comp);
+            break;
+        }
+        Comp_Process_Func callback = NULL;
+        if (cproc->func_task >= cpfl_computer_check_build_all_rooms &&
+            cproc->func_task <= cpfl_computer_completed_task)
+            callback = computer_process_func_list[cproc->func_task];
+        if (callback == NULL)
+        {
+            WARNLOG("Invalid task callback for computer process %d",idx);
+            suspend_process(comp, cproc);
+            select_next_computer_process(comp);
+            break;
+        }
+        SYNCDBG(7,"Performing process \"%s\"",cproc->name);
+        long result = callback(comp, cproc);
+        if (comp->task_state == CTaskSt_Perform && comp->ongoing_process == idx)
+        {
+            if (computer_process_is_terminal(cproc) || result == CProcRet_Finish || result == CProcRet_Unk3)
+                select_next_computer_process(comp);
+            else if (result == CProcRet_Fail && !process_has_active_task(comp, idx))
+            {
+                suspend_process(comp, cproc);
+                select_next_computer_process(comp);
+            }
         }
         break;
     }
@@ -1524,34 +1575,106 @@ struct ComputerProcess *computer_player_find_process_by_func_setup(PlayerNumber 
   return NULL;
 }
 
+/* 0x01 means a vein has been assigned/considered; 0x02 means a dig
+ * attempt failed. Failed routes are not a permanent property of the map.
+ * Re-evaluate them at the existing gold-check cadence, keeping successful
+ * and active assignments intact. No transient state is added to saves. */
+static void rearm_gold_processes(struct Computer2 *comp)
+{
+    for (int i = 0; i <= COMPUTER_PROCESSES_COUNT; ++i)
+    {
+        struct ComputerProcess *proc = &comp->processes[i];
+        if (flag_is_set(proc->flags, ComProc_ListEnd))
+            break;
+        if (proc->func_setup == cpfl_computer_setup_dig_to_gold &&
+            flag_is_set(proc->flags, ComProc_Unkn0004))
+        {
+            clear_flag(proc->flags, ComProc_Unkn0004);
+            proc->last_run_turn = 0;
+            proc->process_parameter_3 = 0;
+        }
+    }
+}
+
+static TbBool is_gold_dig_task(const struct ComputerTask *task)
+{
+    return flag_is_set(task->flags, ComTsk_Unkn0001) &&
+        (task->ttype == CTT_DigToGold ||
+         (task->ttype == CTT_WaitForBridge && task->ottype == CTT_DigToGold));
+}
+
+static TbBool any_active_gold_dig_task(void)
+{
+    for (int i = 1; i < COMPUTER_TASKS_COUNT; ++i)
+        if (is_gold_dig_task(&game.computer_task[i]))
+            return true;
+    return false;
+}
+
+static void retry_failed_gold_lookups(struct Computer2 *comp)
+{
+    TbBool active[GOLD_LOOKUP_COUNT] = {0};
+    int idx = comp->task_idx;
+    int n = 0;
+    while (idx != 0 && n < COMPUTER_TASKS_COUNT)
+    {
+        if (idx < 0 || idx >= COMPUTER_TASKS_COUNT)
+            return; // Cannot safely determine which lookups are in use.
+        const struct ComputerTask *task = &game.computer_task[idx];
+        if (is_gold_dig_task(task))
+        {
+            int lookup = task->dig_to_gold.target_lookup_idx;
+            if (lookup < 0 || lookup >= GOLD_LOOKUP_COUNT)
+                return;
+            active[lookup] = true;
+        }
+        idx = task->next_task;
+        ++n;
+    }
+    if (idx != 0)
+        return;
+    TbBool retried = false;
+    PlayerNumber owner = comp->dungeon->owner;
+    for (int i = 0; i < GOLD_LOOKUP_COUNT; ++i)
+    {
+        struct GoldLookup *lookup = get_gold_lookup(i);
+        if ((lookup->flags & 0x01) && !active[i] && (lookup->player_interested[owner] & 0x02))
+        {
+            // A failed task can leave both the assigned and failed bits set.
+            lookup->player_interested[owner] &= ~0x03;
+            retried = true;
+        }
+    }
+    if (retried)
+        rearm_gold_processes(comp);
+}
+
 TbBool computer_player_demands_gold_check(PlayerNumber plyr_idx)
 {
-  //TODO COMPUTER_PLAYER comparing function pointers is a bad practice
-  struct ComputerProcess* dig_process = computer_player_find_process_by_func_setup(plyr_idx, computer_setup_dig_to_gold);
-  // If this computer player has no gold digging process
-  if (dig_process == NULL)
-  {
-      SYNCDBG(18,"Player %d has no digging ability.",(int)plyr_idx);
-      return false;
-  }
-  if ((dig_process->flags & ComProc_Unkn0004) == 0)
-  {
-      SYNCDBG(18,"Player %d isn't interested in digging.",(int)plyr_idx);
-      return false;
-  }
-  SYNCDBG(8,"Player %d wants to start digging.",(int)plyr_idx);
-  // If the computer player needs to dig for gold
-  if (game.turn_last_checked_for_gold+GOLD_DEMAND_CHECK_INTERVAL < get_gameturn())
-  {
-      dig_process->flags &= ~ComProc_Unkn0004;
-      return true;
-  }
-  return false;
+    struct Computer2 *comp = get_computer_player(plyr_idx);
+    if (computer_player_invalid(comp))
+        return false;
+    if (get_gameturn() - game.turn_last_checked_for_gold < GOLD_DEMAND_CHECK_INTERVAL)
+        return false;
+    // There may be multiple gold processes with different distance/budget
+    // settings. Do not depend solely on the first one in the list.
+    for (int i = 0; i <= COMPUTER_PROCESSES_COUNT; ++i)
+    {
+        const struct ComputerProcess *proc = &comp->processes[i];
+        if (flag_is_set(proc->flags, ComProc_ListEnd))
+            break;
+        if (proc->func_setup == cpfl_computer_setup_dig_to_gold &&
+            flag_is_set(proc->flags, ComProc_Unkn0004))
+            return true;
+    }
+    return false;
 }
 
 void process_computer_players2(void)
 {
     TbBool needs_gold_check = false;
+    TbBool retry_failed = (get_gameturn() % GOLD_DEMAND_CHECK_INTERVAL == 0);
+    TbBool active_computers[PLAYERS_COUNT] = {0};
     for (int i = 0; i < PLAYERS_COUNT; i++)
     {
         struct PlayerInfo* player = get_player(i);
@@ -1562,6 +1685,13 @@ void process_computer_players2(void)
         {
           if (player->is_active == 1)
           {
+            struct Computer2 *comp = get_computer_player(i);
+            if (!computer_player_invalid(comp) && !dungeon_invalid(comp->dungeon))
+            {
+                active_computers[i] = true;
+                if (retry_failed)
+                    retry_failed_gold_lookups(comp);
+            }
             process_computer_player2(i);
             if (computer_player_demands_gold_check(i))
             {
@@ -1570,10 +1700,15 @@ void process_computer_players2(void)
           }
         }
     }
-    if (needs_gold_check)
+    // The full scan rewrites lookup indices; defer it while a gold task
+    // (including a bridge-wait subtask) still references any old index.
+    if (needs_gold_check && !any_active_gold_dig_task())
     {
         SYNCDBG(0,"Computer players demand gold check.");
         check_map_for_gold();
+        for (int i = 0; i < PLAYERS_COUNT; ++i)
+            if (active_computers[i])
+                rearm_gold_processes(get_computer_player(i));
     }
 }
 

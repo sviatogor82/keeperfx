@@ -848,13 +848,9 @@ long computer_setup_dig_to_gold(struct Computer2 *comp, struct ComputerProcess *
     long digres = computer_finds_nearest_room_to_gold(comp, &startpos, &gldlook);
     if (digres == -1)
     {
+        // Request a refresh. The player scheduler will perform it when no
+        // active gold task holds an index into the shared lookup array.
         set_flag(cproc->flags, ComProc_Unkn0004);
-        if (((game.turn_last_checked_for_gold + GOLD_DEMAND_CHECK_INTERVAL) < get_gameturn()) || (game.turn_last_checked_for_gold == 0))
-        {
-            SYNCDBG(8, "Can't find nearest room to gold; will refresh gold map");
-            check_map_for_gold();
-            digres = computer_finds_nearest_room_to_gold(comp, &startpos, &gldlook);
-        }
     }
     if (digres <= 0)
     {
@@ -1134,8 +1130,14 @@ long computer_process_sight_of_evil(struct Computer2 *comp, struct ComputerProce
             n = (n + 1) % (GRID*GRID);
         }
         if (i == GRID*GRID) {
+            // All targets have been considered. This process is terminal;
+            // never leave the scheduler in CTaskSt_Perform.
             set_flag(cproc->flags, ComProc_Unkn0004);
-            return CProcRet_Unk3;
+            computer_process_func_list[cproc->func_complete](comp, cproc);
+            suspend_process(comp, cproc);
+            comp->ongoing_process = 0;
+            comp->task_state = CTaskSt_Select;
+            return CProcRet_Finish;
         }
         stl_x = slab_subtile_center(slb_x);
         stl_y = slab_subtile_center(slb_y);
