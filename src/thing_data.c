@@ -186,7 +186,7 @@ void delete_thing_structure_f(struct Thing *thing, TbBool deleting_everything, c
     remove_thing_from_its_class_list(thing);
     remove_thing_from_mapwho(thing);
     if (thing->index > 0) {
-        if (thing->index <= SYNCED_THINGS_COUNT) {
+        if (thing->index < SYNCED_THINGS_COUNT) {
             push_free_thing_index(game.synced_free_things, &game.synced_free_things_count, SYNCED_THINGS_COUNT, thing->index);
         } else {
             push_free_thing_index(game.unsynced_free_things, &game.unsynced_free_things_count, UNSYNCED_THINGS_COUNT, thing->index);

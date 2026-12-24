@@ -399,7 +399,8 @@ void process_player_research(PlayerNumber plyr_idx)
     case RsCat_Creature:
         if (dungeon->creature_allowed[rsrchval->rkind])
         {
-            dungeon->creature_force_enabled[rsrchval->rkind]++;
+            if (dungeon->creature_force_enabled[rsrchval->rkind] < CREATURES_COUNT-1)
+                dungeon->creature_force_enabled[rsrchval->rkind]++;
         }
         else 
         {          

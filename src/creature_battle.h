@@ -27,7 +27,7 @@ extern "C" {
 #endif
 
 /** Max amount of battles supported on any map. */
-#define BATTLES_COUNT          192
+#define BATTLES_COUNT         1024
 #define MESSAGE_BATTLERS_COUNT   8
 /******************************************************************************/
 #pragma pack(1)

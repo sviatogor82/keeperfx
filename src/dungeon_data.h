@@ -169,9 +169,9 @@ struct Dungeon {
     int hold_audience_cast_turn;
     int scavenge_counters_turn;
     /** Counter of creatures scavenging of each kind, zeroized and recomputed each game turn. */
-    unsigned char creatures_scavenging[CREATURE_TYPES_MAX];
+    uint16_t creatures_scavenging[CREATURE_TYPES_MAX];
     /** Counter of creatures praying. */
-    unsigned char creatures_praying[CREATURE_TYPES_MAX];
+    uint16_t creatures_praying[CREATURE_TYPES_MAX];
     unsigned char chickens_sacrificed;
     unsigned char gold_piles_sacrificed;
     unsigned char creature_sacrifice[CREATURE_TYPES_MAX];
@@ -221,7 +221,7 @@ struct Dungeon {
     /** How many creatures are force-enabled for each kind.
      * Force-enabled creature can come from portal without additional conditions,
      * but only until dungeon has up to given amount of their kind. */
-    unsigned char creature_force_enabled[CREATURE_TYPES_MAX];
+    uint16_t creature_force_enabled[CREATURE_TYPES_MAX];
     /** Defines whether a creature of each kind is allowed to come from portal.
      * Allowed creatures can join a dungeon if whether attraction condition is met
      * or force-enabled amount isn't reached. */
@@ -238,7 +238,7 @@ struct Dungeon {
     uint32_t digger_stack_length;
     unsigned char visible_event_idx;
     /** Array with battle indexes with the battles currently visible in fight event message */
-    unsigned char visible_battles[3];
+    BattleIndex visible_battles[3];
     short zoom_annoyed_creature_idx;
     int32_t total_experience_creatures_gained;
     int32_t total_research_points;
@@ -260,7 +260,7 @@ struct Dungeon {
     int32_t portal_scavenge_boost;
     /** Stores how many creatures of each kind of has joined the dungeon during the level.
      * Values are saturated at 255. */
-    unsigned char creature_models_joined[CREATURE_TYPES_MAX];
+    uint16_t creature_models_joined[CREATURE_TYPES_MAX];
     uint32_t fights_num;
     unsigned char research_override; // could be easily changed into flags..
     int last_creature_dropped_gameturn;

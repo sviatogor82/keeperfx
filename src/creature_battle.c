@@ -123,7 +123,7 @@ BattleIndex find_first_battle_of_mine(PlayerNumber plyr_idx)
 
 BattleIndex find_last_battle_of_mine(PlayerNumber plyr_idx)
 {
-    for (long i = BATTLES_COUNT; i > 0; i--)
+    for (long i = BATTLES_COUNT-1; i > 0; i--)
     {
         struct CreatureBattle* battle = creature_battle_get(i);
         if (battle->fighters_num != 0)
@@ -466,7 +466,7 @@ long setup_player_battlers(struct PlayerInfo *player, struct CreatureBattle *bat
     return friendly_pos+enemy_pos;
 }
 
-long setup_my_battlers(unsigned char battle_idx, unsigned short *friendly_battlers, unsigned short *enemy_battlers)
+long setup_my_battlers(BattleIndex battle_idx, unsigned short *friendly_battlers, unsigned short *enemy_battlers)
 {
     // Clear the battlers
     clear_battlers(friendly_battlers, enemy_battlers);

@@ -1617,8 +1617,8 @@ void clear_things_and_persons_data(void)
             }
         }
     }
-    game.synced_free_things_count = SYNCED_THINGS_COUNT-1; // 1 to 8191. Note: COUNT macros aren't real representations of how many things there should be, all of them are off by 1.
-    game.unsynced_free_things_count = UNSYNCED_THINGS_COUNT-1; // 8192 to 12287
+    game.synced_free_things_count = SYNCED_THINGS_COUNT-1; // Index 0 is reserved.
+    game.unsynced_free_things_count = UNSYNCED_THINGS_COUNT; // All unsynced indices are valid.
 
     for (i=0; i < CREATURES_COUNT; i++)
     {
@@ -1705,7 +1705,7 @@ void delete_all_thing_structures(void)
         }
     }
     game.synced_free_things_count = SYNCED_THINGS_COUNT-1;
-    game.unsynced_free_things_count = UNSYNCED_THINGS_COUNT-1;
+    game.unsynced_free_things_count = UNSYNCED_THINGS_COUNT;
 }
 
 void delete_all_structures(void)

@@ -23,7 +23,8 @@
 #include "bflib_basics.h"
 
 /** Max amount of creatures supported on any map. */
-#define CREATURES_COUNT       1024
+#define CREATURES_COUNT       2048
+#define WIND_AFFECTED_BYTES   ((CREATURES_COUNT + 7) / 8)
 
 
 #ifdef __cplusplus
@@ -187,8 +188,8 @@ struct Thing {
         short target_idx;
         CrtrExpLevel shot_level;
         struct Coord3d originpos;
-        int num_wind_affected;
-        CctrlIndex wind_affected_creature[CREATURES_COUNT];  //list of wind affected Creatures
+        // One bit per CreatureControl slot; preserves the original index-based membership.
+        uint8_t wind_affected_creature[WIND_AFFECTED_BYTES];
       } shot;
       struct {
         int32_t x;
@@ -334,7 +335,19 @@ enum ThingAddFlags //named this way because they were part of the ThingAdd struc
 };
 
 #pragma pack()
-/******************************************************************************/
+/*******************************************************************************/
+static inline TbBool wind_has_affected_creature(const struct Thing *shot, CctrlIndex idx)
+{
+    return idx > 0 && idx < CREATURES_COUNT &&
+        (shot->shot.wind_affected_creature[idx / 8] & (1u << (idx % 8))) != 0;
+}
+
+static inline void wind_mark_affected_creature(struct Thing *shot, CctrlIndex idx)
+{
+    if (idx > 0 && idx < CREATURES_COUNT)
+        shot->shot.wind_affected_creature[idx / 8] |= (uint8_t)(1u << (idx % 8));
+}
+/*******************************************************************************/
 #define allocate_free_thing_structure(class_id) allocate_free_thing_structure_f(class_id, __func__)
 struct Thing *allocate_free_thing_structure_f(unsigned char class_id, const char *func_name);
 TbBool i_can_allocate_free_thing_structure(unsigned char class_id);

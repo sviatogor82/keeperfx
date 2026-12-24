@@ -1695,13 +1695,13 @@ void process_thing_spell_teleport_effects(struct Thing *thing, struct CastedSpel
                     if (active_battle_exists(thing->owner))
                     {
                         long count = 0;
-                        if (player->battleid > BATTLES_COUNT)
+                        if (player->battleid == 0 || player->battleid >= BATTLES_COUNT)
                         {
                             player->battleid = 1;
                         }
-                        for (i = player->battleid; i <= BATTLES_COUNT; i++)
+                        for (i = player->battleid; ; i++)
                         {
-                            if (i > BATTLES_COUNT)
+                            if (i >= BATTLES_COUNT)
                             {
                                 i = 1;
                                 player->battleid = 1;
@@ -1720,16 +1720,10 @@ void process_thing_spell_teleport_effects(struct Thing *thing, struct CastedSpel
                                     break;
                                 }
                             }
-                            if (count >= BATTLES_COUNT)
+                            if (count >= BATTLES_COUNT-1)
                             {
                                 player->battleid = 1;
                                 break;
-                            }
-                            if (i >= BATTLES_COUNT)
-                            {
-                                i = 0;
-                                player->battleid = 1;
-                                continue;
                             }
                         }
                     }
@@ -4986,9 +4980,9 @@ TbBool creature_count_below_map_limit(TbBool temp_creature)
 struct Thing *create_creature(struct Coord3d *pos, ThingModel model, PlayerNumber owner)
 {
     struct CreatureModelConfig *crconf = creature_stats_get(model);
-    if (game.thing_lists[TngList_Creatures].count >= CREATURES_COUNT)
+    if (game.thing_lists[TngList_Creatures].count >= CREATURES_COUNT-1)
     {
-        ERRORLOG("Cannot create %s for player %d. Creature limit %d reached.", creature_code_name(model), (int)owner, CREATURES_COUNT);
+        ERRORLOG("Cannot create %s for player %d. Creature limit %d reached.", creature_code_name(model), (int)owner, CREATURES_COUNT-1);
         return INVALID_THING;
     }
     if (!i_can_allocate_free_thing_structure(TCls_Creature))

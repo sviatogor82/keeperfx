@@ -1897,14 +1897,10 @@ static TngUpdateRet affect_thing_by_wind(struct Thing *thing, ModTngFilterParam 
                     creature_distance = origin_distance;
 
                     // Check the the spell instance for already affected creatures
-                    for (int i = 0; i < shotng->shot.num_wind_affected; i++)
+                    if (wind_has_affected_creature(shotng, cctrl->index))
                     {
-                        if (shotng->shot.wind_affected_creature[i] == cctrl->index)
-                        {
-                            creatureAlreadyAffected = true;
-                            set_flag(cctrl->spell_flags, CSAfF_Wind);
-                            break;
-                        }
+                        creatureAlreadyAffected = true;
+                        set_flag(cctrl->spell_flags, CSAfF_Wind);
                     }
                 }
                 if ((creature_distance < blow_distance) && !creature_is_immune_to_spell_effect(thing, CSAfF_Wind) && !creatureAlreadyAffected)
@@ -1916,8 +1912,8 @@ static TngUpdateRet affect_thing_by_wind(struct Thing *thing, ModTngFilterParam 
                 } // If weight_affect_push_rule is on.
                 else if (game.conf.rules[thing->owner].magic.weight_calculate_push > 0 && creature_distance >= blow_distance && !creatureAlreadyAffected)
                 {
-                    // Add creature index to wind_affected_creature array.
-                    shotng->shot.wind_affected_creature[shotng->shot.num_wind_affected++] = cctrl->index;
+                    // Remember this control slot for the lifetime of this projectile.
+                    wind_mark_affected_creature(shotng, cctrl->index);
                 }
             }
             break;

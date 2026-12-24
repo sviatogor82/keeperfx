@@ -488,7 +488,7 @@ TbBool mark_creature_joined_dungeon(struct Thing *creatng)
     {
         event_create_event(creatng->mappos.x.val, creatng->mappos.y.val, EvKind_NewCreature, creatng->owner, creatng->index);
     }
-    if (dungeon->creature_models_joined[creatng->model] < 255)
+    if (dungeon->creature_models_joined[creatng->model] < UINT16_MAX)
     {
         dungeon->creature_models_joined[creatng->model]++;
     }
@@ -560,7 +560,7 @@ void init_dungeons(void)
         dungeon->modifier.scavenging_cost = 100;
         dungeon->modifier.loyalty = 100;
         dungeon->color_idx = i;
-        memset(dungeon->creature_models_joined, 0, CREATURE_TYPES_MAX);
+        memset(dungeon->creature_models_joined, 0, sizeof(dungeon->creature_models_joined));
     }
 }
 

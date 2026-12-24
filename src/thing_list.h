@@ -31,9 +31,9 @@ extern "C" {
 
 /******************************************************************************/
 #define THING_CLASSES_COUNT    14
-#define SYNCED_THINGS_COUNT    8192
+#define SYNCED_THINGS_COUNT    16384
 #define UNSYNCED_THINGS_COUNT  4096
-#define THINGS_COUNT           SYNCED_THINGS_COUNT+UNSYNCED_THINGS_COUNT
+#define THINGS_COUNT          (SYNCED_THINGS_COUNT + UNSYNCED_THINGS_COUNT)
 
 enum ThingClassIndex {
     TCls_Empty        =  0,

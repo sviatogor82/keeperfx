@@ -4071,7 +4071,8 @@ unsigned short setup_excess_creatures_to_leave_or_die(short max_remain)
     {
         return count;
     }
-    while (i != 0)
+    const unsigned long excess = slist->count - max_remain;
+    while (i != 0 && (unsigned long)count < excess)
     {
         struct Thing* thing = thing_get(i);
         if (thing_is_invalid(thing))

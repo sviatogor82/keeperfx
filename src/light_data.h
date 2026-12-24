@@ -23,7 +23,7 @@
 #include "bflib_basics.h"
 
 #define LIGHT_MAX_RANGE       256 // Large enough to cover the whole map
-#define LIGHTS_COUNT         2048
+#define LIGHTS_COUNT         4096
 
 #ifdef __cplusplus
 extern "C" {
