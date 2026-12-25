@@ -435,7 +435,7 @@ int simple_frontend_sprite_width_units_per_px(const struct GuiButton *gbtn, long
  * @param base_width Width of the button before scaling.
  * @param text Text to be displayed.
  */
-void draw_button_string(struct GuiButton *gbtn, int base_width, const char *text)
+static void draw_button_string_internal(struct GuiButton *gbtn, int base_width, const char *text, TbBool creature_count)
 {
     static unsigned char cursor_type = 0;
     unsigned long flgmem = lbDisplay.DrawFlags;
@@ -531,11 +531,41 @@ void draw_button_string(struct GuiButton *gbtn, int base_width, const char *text
             }
         }
     }
+    if (creature_count)
+    {
+        // These counters contain only ASCII digits and an optional slash.
+        // Restore the old AI space offset for EVERY owner, then move one digit
+        // further right. Explicit placement avoids asymmetric padding/wrapping.
+        int text_width;
+        for (;;)
+        {
+            text_width = 0;
+            for (const char* c = dtext; *c; ++c)
+                text_width += LbTextCharWidthM((unsigned char)*c, tx_units_per_px);
+            if (text_width <= width || tx_units_per_px <= 1)
+                break;
+            --tx_units_per_px;
+        }
+        int centered_x = (width + (int)w - text_width) / 2;
+        int offset = LbTextCharWidthM(' ', tx_units_per_px) + LbTextCharWidthM('0', tx_units_per_px);
+        w = max(0, min(centered_x + offset, width - text_width));
+        lbDisplay.DrawFlags = Lb_TEXT_HALIGN_LEFT;
+    }
     LbTextDrawResized(w, h, tx_units_per_px, dtext);
     LbTextSetJustifyWindow(0, 0, LbGraphicsScreenWidth());
     LbTextSetClipWindow(0/pixel_size, 0/pixel_size, MyScreenWidth/pixel_size, MyScreenHeight/pixel_size);
     LbTextSetWindow(0/pixel_size, 0/pixel_size, MyScreenWidth/pixel_size, MyScreenHeight/pixel_size);
     lbDisplay.DrawFlags = flgmem;
+}
+
+void draw_button_string(struct GuiButton *gbtn, int base_width, const char *text)
+{
+    draw_button_string_internal(gbtn, base_width, text, false);
+}
+
+void draw_button_creature_count(struct GuiButton *gbtn, int base_width, const char *text)
+{
+    draw_button_string_internal(gbtn, base_width, text, true);
 }
 
 void draw_message_box_at(long startx, long starty, long box_width, long box_height, long spritesx, long spritesy)

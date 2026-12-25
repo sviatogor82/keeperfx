@@ -40,6 +40,9 @@
 #include "room_jobs.h"
 #include "room_workshop.h"
 #include "power_hand.h"
+#include "magic_powers.h"
+#include "config_magic.h"
+#include "bflib_sound.h"
 #include "gui_soundmsgs.h"
 #include "game_legacy.h"
 #include "post_inc.h"
@@ -706,8 +709,8 @@ long process_sacrifice_award(struct Coord3d *pos, ThingModel model, PlayerNumber
         }
       }
       SYNCDBG(8,"Creature %d used in sacrifice %d",(int)model,(int)(sac-&game.conf.rules[0].sacrifices.sacrifice_recipes[0]));
-      // Check if the complete sacrifice condition is met
-      if (sacrifice_victim_conditions_met(dungeon, sac))
+      // Spell rituals accumulate sacrifices but never execute on sacrifice alone.
+      if (sac->action != SacA_MkCreatureWithPower && sacrifice_victim_conditions_met(dungeon, sac))
       {
         SYNCDBG(6,"Sacrifice recipe %d condition met, action %d for player %d",(int)(sac-&game.conf.rules[0].sacrifices.sacrifice_recipes[0]),(int)sac->action,(int)plyr_idx);
         CrtrExpLevel exp_level = creature_sacrifice_average_exp_level(dungeon, sac);
@@ -767,8 +770,120 @@ long process_sacrifice_award(struct Coord3d *pos, ThingModel model, PlayerNumber
       }
     }
     sac++;
-  } while (sac->action != SacA_None);
+  } while (sac < &game.conf.rules[0].sacrifices.sacrifice_recipes[MAX_SACRIFICE_RECIPES] && sac->action != SacA_None);
   return ret;
+}
+
+// Rituals deliberately use the existing per-player sacrifice ledger (not per room).
+// If several recipes for the same power are ready, the first configured one wins.
+static struct SacrificeRecipe *find_temple_ritual(PlayerNumber player, PowerKind power, TbBool require_ready)
+{
+    struct Dungeon *dungeon = get_players_num_dungeon(player);
+    if (dungeon_invalid(dungeon) || power == 0 || power >= game.conf.magic_conf.power_types_count)
+        return NULL;
+    for (int i = 1; i < MAX_SACRIFICE_RECIPES; ++i)
+    {
+        struct SacrificeRecipe *sac = &game.conf.rules[0].sacrifices.sacrifice_recipes[i];
+        if (sac->action != SacA_MkCreatureWithPower || SACRIFICE_RITUAL_POWER(sac->param) != power)
+            continue;
+        ThingModel model = SACRIFICE_RITUAL_MODEL(sac->param);
+        if (model <= 0 || model >= game.conf.crtr_conf.model_count || sac->victims[0] <= 0)
+            continue;
+        TbBool valid = true;
+        for (int j = 0; j < MAX_SACRIFICE_VICTIMS; ++j)
+            if (sac->victims[j] < 0 || sac->victims[j] >= game.conf.crtr_conf.model_count)
+                valid = false;
+        if (valid && (!require_ready || sacrifice_victim_conditions_met(dungeon, sac)))
+            return sac;
+    }
+    return NULL;
+}
+
+TbBool temple_ritual_target(PlayerNumber player, PowerKind power, MapSubtlCoord x, MapSubtlCoord y)
+{
+    if (player < 0 || player >= DUNGEONS_COUNT || subtile_coords_invalid(x, y))
+        return false;
+    if (!find_temple_ritual(player, power, false))
+        return false;
+    struct Room *room = subtile_room_get(x, y);
+    return !room_is_invalid(room) && room->owner == player &&
+        room_role_matches(room->kind, RoRoF_CrSacrifice) &&
+        subtile_has_sacrificial_on_top(x, y) && subtile_revealed(x, y, player);
+}
+
+TbBool temple_ritual_ready(PlayerNumber player, PowerKind power, MapSubtlCoord x, MapSubtlCoord y)
+{
+    if (!temple_ritual_target(player, power, x, y) || !is_power_available(player, power))
+        return false;
+    const struct PowerConfigStats *powerst = get_power_model_stats(power);
+    if ((powerst->can_cast_flags & PwCast_NeedsDelay) != 0 &&
+        get_gameturn() <= get_player(player)->power_of_cooldown_turn)
+        return false;
+    return find_temple_ritual(player, power, true) != NULL &&
+        creature_count_below_map_limit(0) &&
+        game.synced_free_things_count > 0 && i_can_allocate_free_control_structure();
+}
+
+// Unlike the legacy helper, repeated victims must not stop counting other models.
+// Use the original per-model ledger semantics: successful recipes clear matching models.
+static CrtrExpLevel temple_ritual_reward_level(const struct Dungeon *dungeon, const struct SacrificeRecipe *sac)
+{
+    long count = 0, exp = 0;
+    for (int i = 0; i < MAX_SACRIFICE_VICTIMS; ++i)
+    {
+        ThingModel model = sac->victims[i];
+        if (model == 0)
+            continue;
+        TbBool seen = false;
+        for (int j = 0; j < i; ++j)
+            if (sac->victims[j] == model)
+                seen = true;
+        if (!seen)
+        {
+            count += dungeon->creature_sacrifice[model];
+            exp += dungeon->creature_sacrifice_exp[model];
+        }
+    }
+    // The existing ledger stores levels as exp_level+1; keep the usual temple reward bonus.
+    return min(CREATURE_MAX_LEVEL - 1, count > 0 ? exp / count : 0);
+}
+
+TbResult cast_temple_ritual(PlayerNumber player, PowerKind power, KeepPwrLevel level, MapSubtlCoord x, MapSubtlCoord y)
+{
+    if (!temple_ritual_ready(player, power, x, y))
+        return Lb_FAIL;
+    struct SacrificeRecipe *sac = find_temple_ritual(player, power, true);
+    struct Dungeon *dungeon = get_players_num_dungeon(player);
+    ThingModel model = SACRIFICE_RITUAL_MODEL(sac->param);
+    CrtrExpLevel exp_level = temple_ritual_reward_level(dungeon, sac);
+    if (level >= MAGIC_OVERCHARGE_LEVELS)
+        level = MAGIC_OVERCHARGE_LEVELS - 1;
+    GoldAmount price = compute_power_price(player, power, level);
+    if (!pay_for_spell(player, power, level))
+        return Lb_FAIL;
+    struct Coord3d pos;
+    pos.x.val = subtile_coord_center(x);
+    pos.y.val = subtile_coord_center(y);
+    pos.z.val = get_floor_height(x, y);
+    // Capacity has been checked immediately before charging. A defensive refund is
+    // still necessary if a creation fails unexpectedly. The sacrifice ledger is untouched.
+    if (!summon_creature(model, &pos, player, exp_level))
+    {
+        if (price > 0)
+        {
+            dungeon->offmap_money_owned += price;
+            dungeon->total_money_owned += price;
+        }
+        return Lb_FAIL;
+    }
+    dungeon->lvstats.creatures_from_sacrifice++;
+    dungeon->creature_awarded[model]++;
+    creature_sacrifice_reset(dungeon, sac);
+    get_player(player)->power_of_cooldown_turn = get_gameturn() + get_power_model_stats(power)->cast_cooldown;
+    if (is_my_player_number(player))
+        output_message(SMsg_SacrificeReward, 0);
+    SYNCLOG("Temple ritual: player %d, power %s, reward %s", (int)player, power_code_name(power), creature_code_name(model));
+    return Lb_SUCCESS;
 }
 
 void process_sacrifice_creature(struct Coord3d *pos, ThingModel model, PlayerNumber owner, TbBool partial)
@@ -975,6 +1090,8 @@ void script_set_sacrifice_recipe(const int action, const int param, ThingModel* 
         {
             break;
         }
+        if (sac->action == SacA_MkCreatureWithPower)
+            continue;
         if (memcmp(victims, sac->victims, MAX_SACRIFICE_VICTIMS * sizeof(char)) == 0)
         {
             sac->action = action;
@@ -988,6 +1105,7 @@ void script_set_sacrifice_recipe(const int action, const int param, ThingModel* 
                 {
                     memmove(sac, sac + 1, remaining * sizeof(*sac));
                 }
+                memset(&game.conf.rules[0].sacrifices.sacrifice_recipes[MAX_SACRIFICE_RECIPES - 1], 0, sizeof(*sac));
             }
             return;
         }
@@ -1000,7 +1118,7 @@ void script_set_sacrifice_recipe(const int action, const int param, ThingModel* 
     }
 
     struct SacrificeRecipe* sac = get_unused_sacrifice_recipe_slot();
-    if (!sac)  // Properly check for NULL
+    if (sac == &game.conf.rules[0].sacrifices.sacrifice_recipes[0])
     {
         ERRORLOG("No free sacrifice rules");
         return;

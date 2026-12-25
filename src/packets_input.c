@@ -33,6 +33,7 @@
 #include "frontend.h"
 #include "config_players.h"
 #include "magic_powers.h"
+#include "creature_states_pray.h"
 #include "player_utils.h"
 #include "thing_physics.h"
 #include "thing_navigate.h"
@@ -777,7 +778,13 @@ TbBool process_dungeon_control_packet_clicks(long plyr_idx)
             if (((pckt->control_flags & PCtr_LBtnRelease) != 0) && ((pckt->control_flags & PCtr_MapCoordsValid) != 0))
             {
                 i = get_power_overcharge_level(player);
-                magic_use_available_power_on_subtile(plyr_idx, pwkind, i, stl_x, stl_y, PwCast_None, PwMod_Default);
+                if (temple_ritual_target(plyr_idx, pwkind, stl_x, stl_y))
+                {
+                    if (cast_temple_ritual(plyr_idx, pwkind, i, stl_x, stl_y) == Lb_FAIL && is_my_player_number(plyr_idx))
+                        play_non_3d_sample(119);
+                }
+                else
+                    magic_use_available_power_on_subtile(plyr_idx, pwkind, i, stl_x, stl_y, PwCast_None, PwMod_Default);
                 unset_packet_control(pckt, PCtr_LBtnRelease);
             }
             break;
@@ -879,6 +886,16 @@ TbBool process_dungeon_control_packet_clicks(long plyr_idx)
             process_mass_trap_door(plyr_idx, true);
             break;
         case PST_CastPowerOnTarget:
+            if ((pckt->control_flags & PCtr_LBtnRelease) != 0 &&
+                (pckt->control_flags & PCtr_MapCoordsValid) != 0 &&
+                temple_ritual_target(plyr_idx, pwkind, stl_x, stl_y))
+            {
+                i = get_power_overcharge_level(player);
+                if (cast_temple_ritual(plyr_idx, pwkind, i, stl_x, stl_y) == Lb_FAIL && is_my_player_number(plyr_idx))
+                    play_non_3d_sample(119);
+                unset_packet_control(pckt, PCtr_LBtnRelease);
+                break;
+            }
             if (thing_is_invalid(thing))
             {
                 break;

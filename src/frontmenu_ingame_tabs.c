@@ -2530,15 +2530,14 @@ void gui_area_player_creature_info(struct GuiButton *gbtn)
             draw_gui_panel_sprite_rmleft_player(gbtn->scr_pos_x, gbtn->scr_pos_y, ps_units_per_px, spr_idx, 44, plyr_idx);
         }
         char text[32];
-        // Text is centered: two leading spaces move the numbers right by one space width.
-        const char* padding = flag_is_set(player->allocflags, PlaF_CompCtrl) ? "  " : "";
+        // Use the same placement for human and computer players.
         if (game.conf.rules[plyr_idx].game.display_portal_limit == true)
         {
-            snprintf(text, sizeof(text), "%s%u/%d", padding, dungeon->num_active_creatrs, dungeon->max_creatures_attracted);
+            snprintf(text, sizeof(text), "%u/%d", dungeon->num_active_creatrs, dungeon->max_creatures_attracted);
         } else {
-            snprintf(text, sizeof(text), "%s%u", padding, dungeon->num_active_creatrs);
+            snprintf(text, sizeof(text), "%u", dungeon->num_active_creatrs);
         }
-        draw_button_string(gbtn, 80, text);
+        draw_button_creature_count(gbtn, 80, text);
     }
 }
 
@@ -2602,32 +2601,68 @@ void gui_switch_players_visible(struct GuiButton *gbtn)
     return;
 }
 
+// Use exactly the rounded widths passed to the sprite renderer. The original
+// eight-zero-digit width is the maximum, even for amounts with more digits.
+static int gold_digit_width(const struct TbSprite* spr, int units_per_px)
+{
+    return max(1, (spr->SWidth * units_per_px + 8) / 16);
+}
+
+static int gold_group_gap(const struct TbSprite* zero, int units_per_px)
+{
+    return max(1, gold_digit_width(zero, units_per_px) / 3);
+}
+
+static int gold_display_width(const struct TbSprite* const digits[], int ndigits,
+    const struct TbSprite* zero, int units_per_px)
+{
+    int width = ((ndigits - 1) / 3) * gold_group_gap(zero, units_per_px);
+    for (int i = 0; i < ndigits; ++i)
+        width += gold_digit_width(digits[i], units_per_px);
+    return width;
+}
+
 void draw_gold_total(PlayerNumber plyr_idx, int32_t scr_x, int32_t scr_y, int32_t units_per_px, long long value)
 {
-    long long i;
     unsigned int flg_mem = lbDisplay.DrawFlags;
+    const struct TbSprite* zero = get_button_sprite(GBS_fontchars_number_dig0);
+    // Long long has at most 19 decimal digits on supported platforms.
+    const struct TbSprite* digits[20];
     int ndigits = 0;
-    int val_width = 0;
-    for (i = value; i > 0; i /= 10) {
-        ndigits++;
+    if (value < 0)
+        value = 0; // Preserve the original display of nonpositive gold.
+    do {
+        digits[ndigits++] = get_button_sprite(GBS_fontchars_number_dig0 + value % 10);
+        value /= 10;
+    } while (value > 0);
+
+    const int max_width = 8 * gold_digit_width(zero, units_per_px);
+    int draw_scale = max(1, units_per_px);
+    int width = gold_display_width(digits, ndigits, zero, draw_scale);
+    while (width > max_width && draw_scale > 1)
+    {
+        --draw_scale;
+        width = gold_display_width(digits, ndigits, zero, draw_scale);
     }
-    const struct TbSprite* spr = get_button_sprite(GBS_fontchars_number_dig0);
-    val_width = scale_value_for_resolution_with_upp(spr->SWidth, units_per_px) * ndigits;
-    if (ndigits > 0)
+    // At very small UI scales even 1-pixel glyphs and gaps could exceed the
+    // budget. The normal game modes have enough room; avoid overflow anyway.
+    if (width > max_width)
     {
-        long pos_x = scr_x + val_width / 2;
-        for (i = value; i > 0; i /= 10)
-        {
-            // Make space for the character first, as we're drawing right char towards left
-            pos_x -= scale_value_for_resolution_with_upp(spr->SWidth, units_per_px);
-            spr = get_button_sprite(i % 10 + GBS_fontchars_number_dig0);
-            LbSpriteDrawResized(pos_x, scr_y, units_per_px, spr);
-        }
-    } else
+        lbDisplay.DrawFlags = flg_mem;
+        return;
+    }
+    int pos_x = scr_x - width / 2;
+    const int original_height = (zero->SHeight * units_per_px + 8) / 16;
+    const int gap = gold_group_gap(zero, draw_scale);
+    for (int i = ndigits - 1; i >= 0; --i)
     {
-        // Just draw zero
-        spr = get_button_sprite(GBS_fontchars_number_dig0);
-        LbSpriteDrawResized(scr_x, scr_y, units_per_px, spr);
+        const struct TbSprite* spr = digits[i];
+        const int dw = gold_digit_width(spr, draw_scale);
+        const int dh = max(1, (spr->SHeight * draw_scale + 8) / 16);
+        LbSpriteDrawScaled(pos_x, scr_y + (original_height - dh) / 2, spr, dw, dh);
+        pos_x += dw;
+        if (i > 0 && i % 3 == 0)
+            pos_x += gap;
     }
     lbDisplay.DrawFlags = flg_mem;
 }

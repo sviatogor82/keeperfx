@@ -54,6 +54,11 @@ TbBool add_anger_to_all_creatures_of_player(PlayerNumber plyr_idx, short percent
 TbBool find_temple_pool(int player_idx, struct Coord3d *pos);
 void process_sacrifice_creature(struct Coord3d *pos, ThingModel model, PlayerNumber owner, TbBool partial);
 
+// A ritual target reserves an owned sacrificial pool for a configured power.
+TbBool temple_ritual_target(PlayerNumber player, PowerKind power, MapSubtlCoord x, MapSubtlCoord y);
+TbBool temple_ritual_ready(PlayerNumber player, PowerKind power, MapSubtlCoord x, MapSubtlCoord y);
+TbResult cast_temple_ritual(PlayerNumber player, PowerKind power, KeepPwrLevel level, MapSubtlCoord x, MapSubtlCoord y);
+
 void script_set_sacrifice_recipe(const int action, const int param, ThingModel* victims);
 /******************************************************************************/
 #ifdef __cplusplus

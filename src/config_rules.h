@@ -41,6 +41,7 @@ enum SacrificeAction {
     SacA_PosUniqFunc,
     SacA_CustomReward,
     SacA_CustomPunish,
+    SacA_MkCreatureWithPower, // param: power (high 16 bits), model (low 16 bits)
 };
 
 enum UniqueFunctions {
@@ -68,6 +69,11 @@ struct SacrificeRecipe {
     int32_t action;
     int32_t param;
 };
+
+// Keep the saved SacrificeRecipe layout unchanged.
+#define SACRIFICE_RITUAL_PARAM(model, power) ((int32_t)(((uint32_t)(power) << 16) | (uint16_t)(model)))
+#define SACRIFICE_RITUAL_MODEL(param) ((ThingModel)((uint32_t)(param) & 0xffffu))
+#define SACRIFICE_RITUAL_POWER(param) ((PowerKind)((uint32_t)(param) >> 16))
 
 struct GameRulesConfig {
     GoldAmount pot_of_gold_holds;

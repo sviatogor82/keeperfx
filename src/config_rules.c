@@ -28,6 +28,7 @@
 #include "config_terrain.h"
 #include "config_lenses.h"
 #include "config_magic.h"
+#include "config_players.h"
 #include "config_creature.h"
 #include "game_merge.h"
 #include "room_library.h"
@@ -240,17 +241,26 @@ const struct NamedCommand research_desc[] = {
   {NULL,                           0},
 };
 
-const struct NamedCommand rules_sacrifices_commands[] = {
-  {"MKCREATURE",                   SacA_MkCreature},
-  {"MKGOODHERO",                   SacA_MkGoodHero},
-  {"NEGSPELLALL",                  SacA_NegSpellAll},
-  {"POSSPELLALL",                  SacA_PosSpellAll},
-  {"NEGUNIQFUNC",                  SacA_NegUniqFunc},
-  {"POSUNIQFUNC",                  SacA_PosUniqFunc},
-  {"CUSTOMREWARD",                 SacA_CustomReward},
+#define SACRIFICE_COMMANDS_COMMON \
+  {"MKCREATURE",                   SacA_MkCreature}, \
+  {"MKGOODHERO",                   SacA_MkGoodHero}, \
+  {"NEGSPELLALL",                  SacA_NegSpellAll}, \
+  {"POSSPELLALL",                  SacA_PosSpellAll}, \
+  {"NEGUNIQFUNC",                  SacA_NegUniqFunc}, \
+  {"POSUNIQFUNC",                  SacA_PosUniqFunc}, \
+  {"CUSTOMREWARD",                 SacA_CustomReward}, \
   {"CUSTOMPUNISH",                 SacA_CustomPunish},
-  {NULL,                           0},
+const struct NamedCommand rules_sacrifices_commands[] = {
+    SACRIFICE_COMMANDS_COMMON
+    {NULL, 0},
 };
+// A magic ritual has a second argument, so it is only exposed by the rules.cfg parser.
+static const struct NamedCommand rules_sacrifices_config_commands[] = {
+    SACRIFICE_COMMANDS_COMMON
+    {"MKCREATUREWITHPOWER", SacA_MkCreatureWithPower},
+    {NULL, 0},
+};
+#undef SACRIFICE_COMMANDS_COMMON
 
 const struct NamedCommand sacrifice_unique_desc[] = {
   {"ALL_CREATRS_ANGRY",            UnqF_MkAllAngry},
@@ -535,17 +545,62 @@ TbBool parse_rules_sacrifices_blocks(char *buf, long len, const char *config_tex
     }
     // If the block exists, clear previous data.
     clear_sacrifice_recipes();
-#define COMMAND_TEXT(cmd_num) get_conf_parameter_text(rules_sacrifices_commands,cmd_num)
+#define COMMAND_TEXT(cmd_num) get_conf_parameter_text(rules_sacrifices_config_commands,cmd_num)
     while (pos<len)
     {
         // Finding command number in this line.
-        int cmd_num = recognize_conf_command(buf, &pos, len, rules_sacrifices_commands);
+        int cmd_num = recognize_conf_command(buf, &pos, len, rules_sacrifices_config_commands);
         // Now store the config item in correct place.
         if (cmd_num == ccr_endOfBlock) break; // If next block starts.
         int n = 0;
         struct SacrificeRecipe* sac;
         switch (cmd_num)
         {
+        case SacA_MkCreatureWithPower:
+        {
+            struct SacrificeRecipe recipe = {0};
+            // Commit only a fully valid recipe; malformed lines must not reserve a slot.
+            if (get_conf_parameter_single(buf, &pos, len, word_buf, sizeof(word_buf)) <= 0)
+                goto invalid_ritual;
+            int model = get_id(creature_desc, word_buf);
+            if (model <= 0 || model >= game.conf.crtr_conf.model_count)
+                goto invalid_ritual;
+            if (get_conf_parameter_single(buf, &pos, len, word_buf, sizeof(word_buf)) <= 0)
+                goto invalid_ritual;
+            int power = get_id(power_desc, word_buf);
+            if (power <= 0 || power >= game.conf.magic_conf.power_types_count)
+                goto invalid_ritual;
+            const struct PowerConfigStats *powerst = get_power_model_stats(power);
+            if ((powerst->config_flags & PwCF_IsParent) != 0 ||
+                (powerst->work_state != PST_CastPowerOnTarget && powerst->work_state != PSt_CastPowerOnSubtile &&
+                 powerst->work_state != PSt_CreateDigger && powerst->work_state != PSt_SightOfEvil &&
+                 powerst->work_state != PSt_CallToArms))
+                goto invalid_ritual;
+            while (get_conf_parameter_single(buf, &pos, len, word_buf, sizeof(word_buf)) > 0)
+            {
+                if (word_buf[0] == ';' || word_buf[0] == '#')
+                    break;
+                i = get_id(creature_desc, word_buf);
+                if (i <= 0 || i >= game.conf.crtr_conf.model_count || n >= MAX_SACRIFICE_VICTIMS)
+                    goto invalid_ritual;
+                recipe.victims[n++] = i;
+            }
+            if (n == 0)
+                goto invalid_ritual;
+            sac = get_unused_sacrifice_recipe_slot();
+            if (sac == &game.conf.rules[0].sacrifices.sacrifice_recipes[0])
+            {
+                CONFWRNLOG("No free slot for temple ritual in %s.", config_textname);
+                break;
+            }
+            recipe.action = SacA_MkCreatureWithPower;
+            recipe.param = SACRIFICE_RITUAL_PARAM(model, power);
+            *sac = recipe;
+            break;
+        invalid_ritual:
+            CONFWRNLOG("Invalid MkCreatureWithPower recipe in %s.", config_textname);
+            break;
+        }
         case 1: // MKCREATURE
         case 2: // MKGOODHERO
             i = 0;

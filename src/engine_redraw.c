@@ -57,6 +57,7 @@
 #include "config_magic.h"
 #include "config_spritecolors.h"
 #include "magic_powers.h"
+#include "creature_states_pray.h"
 #include "game_merge.h"
 #include "game_legacy.h"
 #include "creature_instances.h"
@@ -702,7 +703,10 @@ TbBool draw_spell_cursor(ThingIndex tng_idx, MapSubtlCoord stl_x, MapSubtlCoord 
     struct Thing* thing = thing_get(tng_idx);
     TbBool allow_cast = false;
     const struct PowerConfigStats* powerst = get_power_model_stats(pwkind);
-    allow_cast = can_cast_spell(player->id_number, pwkind, stl_x, stl_y, thing, CastChk_SkipThing);
+    if (tng_idx == 0 && temple_ritual_target(player->id_number, pwkind, stl_x, stl_y))
+        allow_cast = temple_ritual_ready(player->id_number, pwkind, stl_x, stl_y);
+    else
+        allow_cast = can_cast_spell(player->id_number, pwkind, stl_x, stl_y, thing, CastChk_SkipThing);
     if (!allow_cast)
     {
         set_pointer_graphic(MousePG_DenyMark);
