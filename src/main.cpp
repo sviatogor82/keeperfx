@@ -2748,7 +2748,7 @@ static bool duel_batch_begin(void)
             duel_batch_fail("initial_shot_or_effect"); return false;
         }
         if (t->class_id != TCls_Creature) continue;
-        if (t->owner < 0 || t->owner > 1 || n >= 2 || duel_batch.principal[t->owner].index) {
+        if (t->owner > 1 || n >= 2 || duel_batch.principal[t->owner].index) {
             duel_batch_fail("initial_creature_count_or_owner"); return false;
         }
         const struct CreatureControl *c = creature_control_get_from_thing(t);
