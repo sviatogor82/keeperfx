@@ -1271,6 +1271,121 @@ TbBool screen_to_map(struct Camera *camera, int32_t screen_x, int32_t screen_y, 
     return result;
 }
 
+// Local UI data only: never serialize it or use it for simulation decisions.
+static char creature_display_names[CREATURE_TYPES_MAX][COMMAND_WORD_LEN];
+static int creature_display_count;
+
+void load_creature_display_order(void)
+{
+    creature_display_count = 0;
+    const char* fname = prepare_file_path(FGrp_FxData, "creature_display.cfg");
+    TbFileHandle handle = LbFileOpen(fname, Lb_FILE_MODE_READ_ONLY);
+    if (!handle)
+        return; // Optional file: deterministic model-ID fallback.
+    const long len = LbFileLengthHandle(handle);
+    if (len <= 0 || len > 65536)
+    {
+        WARNLOG("Invalid creature display order file size: %ld", len);
+        LbFileClose(handle);
+        return;
+    }
+    char* buf = (char*)malloc((size_t)len + 1);
+    if (buf == NULL)
+    {
+        LbFileClose(handle);
+        return;
+    }
+    const int read_size = LbFileRead(handle, buf, len);
+    LbFileClose(handle);
+    if (read_size != len)
+    {
+        WARNLOG("Could not read creature_display.cfg");
+        free(buf);
+        return;
+    }
+    buf[len] = '\0';
+    // One exact creature code name per line, optional ';' or '#' comments.
+    // Resolve the names against the current model table at sort time, not load time.
+    char* line = buf;
+    if (len >= 3 && (unsigned char)buf[0] == 0xEF &&
+        (unsigned char)buf[1] == 0xBB && (unsigned char)buf[2] == 0xBF)
+        line += 3;
+    while (*line != '\0' && creature_display_count < CREATURE_TYPES_MAX)
+    {
+        char* next = strchr(line, '\n');
+        if (next != NULL)
+            *next++ = '\0';
+        char* name = line + strspn(line, " \t\r");
+        size_t length = strcspn(name, " \t\r;#");
+        if (length > 0 && length < COMMAND_WORD_LEN)
+        {
+            name[length] = '\0';
+            TbBool duplicate = false;
+            for (int i = 0; i < creature_display_count; i++)
+                if (strcmp(name, creature_display_names[i]) == 0)
+                    duplicate = true;
+            if (!duplicate)
+            {
+                memcpy(creature_display_names[creature_display_count], name, length + 1);
+                creature_display_count++;
+            }
+        }
+        if (next == NULL)
+            break;
+        line = next;
+    }
+    free(buf);
+    SYNCDBG(5, "Loaded %d creature display names", creature_display_count);
+}
+
+static void sort_creature_display_list(int count)
+{
+    // Preserve the dedicated first row used by the special-digger UI.
+    // Other digging models always precede ordinary creatures. Unknown names
+    // do not affect ordering; unlisted models use ascending internal ID.
+    int rank[CREATURE_TYPES_MAX];
+    int group[CREATURE_TYPES_MAX];
+    const ThingModel primary = get_players_special_digger_model(my_player_number);
+    for (int model = 0; model < CREATURE_TYPES_MAX; model++)
+    {
+        rank[model] = CREATURE_TYPES_MAX + model;
+        group[model] = 2;
+        if (model <= 0 || model >= game.conf.crtr_conf.model_count)
+            continue;
+        const struct CreatureModelConfig* crconf = creature_stats_get(model);
+        if (model == primary)
+            group[model] = 0;
+        else if (any_flag_is_set(crconf->model_flags, (CMF_IsDiggingCreature | CMF_IsSpecDigger)))
+            group[model] = 1;
+        for (int i = 0; i < creature_display_count; i++)
+        {
+            if (strcmp(crconf->name, creature_display_names[i]) == 0)
+            {
+                rank[model] = i;
+                break;
+            }
+        }
+    }
+    // The existing activity-list membership and all row consumers are unchanged.
+    for (int i = 1; i < count; i++)
+    {
+        ThingModel model = breed_activities[i];
+        int j = i;
+        while (j > 0)
+        {
+            const ThingModel prev = breed_activities[j - 1];
+            if (model < 0 || model >= CREATURE_TYPES_MAX || prev < 0 || prev >= CREATURE_TYPES_MAX)
+                break;
+            if (group[model] > group[prev] ||
+                (group[model] == group[prev] && rank[model] >= rank[prev]))
+                break;
+            breed_activities[j] = prev;
+            j--;
+        }
+        breed_activities[j] = model;
+    }
+}
+
 void update_creatr_model_activities_list(TbBool forced)
 {
     struct Dungeon *dungeon = get_my_dungeon();
@@ -1325,24 +1440,8 @@ void update_creatr_model_activities_list(TbBool forced)
         no_of_breeds_owned = num_breeds;
     }
 
-    // Reorder breed activities to ensure diggers are correctly positioned
     if (changed || forced)
-    {
-        struct CreatureModelConfig* crconf;
-        ThingModel temp;
-        int write_idx = 1;
-        for (int i = 1; i < num_breeds; i++)
-        {
-            crconf = creature_stats_get(breed_activities[i]);
-            if (any_flag_is_set(crconf->model_flags, (CMF_IsDiggingCreature | CMF_IsSpecDigger)))
-            {
-                temp = breed_activities[i];
-                memmove(&breed_activities[write_idx + 1], &breed_activities[write_idx], (i - write_idx) * sizeof(ThingModel));
-                breed_activities[write_idx] = temp;
-                write_idx++;
-            }
-        }
-    }
+        sort_creature_display_list(num_breeds);
 }
 
 void toggle_hero_health_flowers(void)

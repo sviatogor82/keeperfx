@@ -2529,6 +2529,7 @@ void initialise_tab_tags_and_menu(MenuID menu_id)
 
 void init_gui(void)
 {
+  load_creature_display_order();
   memset(breed_activities, 0, CREATURE_TYPES_MAX *sizeof(uint16_t));
   memset(menu_stack, 0, ACTIVE_MENUS_COUNT*sizeof(unsigned char));
   memset(active_menus, 0, ACTIVE_MENUS_COUNT*sizeof(struct GuiMenu));
