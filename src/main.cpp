@@ -13,6 +13,8 @@
 /******************************************************************************/
 #include "pre_inc.h"
 #include <stdlib.h>
+#include <stdio.h>
+#include <string.h>
 
 #include "platform.h"
 #include "keeperfx.hpp"
@@ -2667,6 +2669,155 @@ static int duel_research_isolated(void)
         && game.loaded_level_number >= 9201 && game.loaded_level_number <= 9212;
 }
 
+/* Optional batch controller. One local fixture per fresh process. The V1 trace
+ * and original offline gate remain authoritative; this only stops at the
+ * agreed observation boundary and controls the initial global RNG streams. */
+struct DuelBatchPrincipal {
+    int index;
+    unsigned long creation;
+    int owner, model, level;
+    long maxhp;
+};
+static struct {
+    bool started, done, fast;
+    unsigned long horizon, count, first;
+    uint32_t seed;
+    DuelBatchPrincipal principal[2];
+    FILE *result;
+} duel_batch;
+
+static bool duel_batch_requested(void)
+{
+    const char *s = getenv("KEEPERFX_DUEL_BATCH");
+    return s && s[0] == '1' && s[1] == '\0';
+}
+
+static bool duel_batch_number(const char *name, unsigned long long maxval, unsigned long long *out)
+{
+    const char *s = getenv(name);
+    if (!s || !*s) return false;
+    unsigned long long v = 0;
+    for (; *s; ++s) {
+        if (*s < '0' || *s > '9') return false;
+        unsigned digit = (unsigned)(*s - '0');
+        if (v > (maxval - digit) / 10) return false;
+        v = v * 10 + digit;
+    }
+    if (!v || v > maxval) return false;
+    *out = v;
+    return true;
+}
+
+static void duel_batch_fail(const char *reason)
+{
+    ERRORLOG("Duel batch rejected: %s", reason);
+    if (duel_batch.result) {
+        fprintf(duel_batch.result, "error,%s\n", reason);
+        fclose(duel_batch.result);
+        duel_batch.result = NULL;
+    }
+    duel_batch.done = true;
+    exit_keeper = true;
+}
+
+static bool duel_batch_begin(void)
+{
+    if (!duel_batch_requested()) return true;
+    if (duel_batch.started) return !duel_batch.done;
+    unsigned long long seed, horizon;
+    const char *result = getenv("KEEPERFX_DUEL_RESULT");
+    const char *trace = getenv("KEEPERFX_DUEL_TRACE");
+    const char *context = getenv("KEEPERFX_DUEL_CONTEXT");
+    const char *fast = getenv("KEEPERFX_DUEL_FAST");
+    if (!duel_research_isolated() || network_is_active() || game.play_gameturn != 0
+        || game.packet_load_enable || game.packet_save_enable || !result || !*result
+        || !trace || !*trace || !context || !*context || strcmp(result,trace)==0
+        || strcmp(result,context)==0 || strcmp(trace,context)==0
+        || !fast || (strcmp(fast,"0") && strcmp(fast,"1"))
+        || !duel_batch_number("KEEPERFX_DUEL_SEED", 4294967295ULL, &seed)
+        || !duel_batch_number("KEEPERFX_DUEL_HORIZON", 48000ULL, &horizon)) {
+        duel_batch_fail("invalid_start_or_environment"); return false;
+    }
+    duel_batch.result = fopen(result,"wb");
+    if (!duel_batch.result) { duel_batch_fail("result_open"); return false; }
+    unsigned n = 0;
+    for (int i = 1; i < THINGS_COUNT; ++i) {
+        const struct Thing *t = thing_get(i);
+        if (!thing_exists(t)) continue;
+        if (t->class_id == TCls_Shot || t->class_id == TCls_Effect) {
+            duel_batch_fail("initial_shot_or_effect"); return false;
+        }
+        if (t->class_id != TCls_Creature) continue;
+        if (t->owner < 0 || t->owner > 1 || n >= 2 || duel_batch.principal[t->owner].index) {
+            duel_batch_fail("initial_creature_count_or_owner"); return false;
+        }
+        const struct CreatureControl *c = creature_control_get_from_thing(t);
+        if (creature_control_invalid(c) || c->max_health <= 0 || t->health != c->max_health) {
+            duel_batch_fail("initial_creature_control_or_hp"); return false;
+        }
+        DuelBatchPrincipal &p = duel_batch.principal[t->owner];
+        p.index = i; p.creation = (unsigned long)t->creation_turn;
+        p.owner = t->owner; p.model = t->model; p.level = c->exp_level;
+        p.maxhp = c->max_health;
+        ++n;
+    }
+    if (n != 2 || !players_are_enemies(0,1) || !players_are_enemies(1,0)) {
+        duel_batch_fail("initial_creatures_or_hostility"); return false;
+    }
+    duel_batch.seed = (uint32_t)seed;
+    duel_batch.horizon = (unsigned long)horizon;
+    duel_batch.fast = fast[0] == '1';
+    /* Start of world update, NOT level-load replay. Native per-Thing RNG is
+     * deliberately untouched (index/creation based in this engine). */
+    game.action_random_seed = duel_batch.seed;
+    game.ai_random_seed = duel_batch.seed * 9377u + 9391u;
+    game.player_random_seed = duel_batch.seed * 9473u + 9479u;
+    game.unsync_random_seed = duel_batch.seed * 9007u + 9011u;
+    game.sound_random_seed = duel_batch.seed * 7919u + 7927u;
+    fprintf(duel_batch.result,"V,1\nstart,%d,%u,%lu,%d,%u,%u\n",
+        (int)game.loaded_level_number,(unsigned)duel_batch.seed,duel_batch.horizon,
+        (int)duel_batch.fast,(unsigned)thing_get(duel_batch.principal[0].index)->random_seed,
+        (unsigned)thing_get(duel_batch.principal[1].index)->random_seed);
+    fflush(duel_batch.result);
+    duel_batch.started = true;
+    return true;
+}
+
+static void duel_batch_after_world(void)
+{
+    if (!duel_batch.started || duel_batch.done) return;
+    ++duel_batch.count;
+    unsigned live = 0;
+    int survivor = -1;
+    long hp = 0;
+    for (int owner = 0; owner < 2; ++owner) {
+        const DuelBatchPrincipal &p = duel_batch.principal[owner];
+        const struct Thing *t = thing_get(p.index);
+        if (!thing_exists(t) || t->class_id != TCls_Creature || (unsigned long)t->creation_turn != p.creation) continue;
+        const struct CreatureControl *c = creature_control_get_from_thing(t);
+        if (creature_control_invalid(c) || t->owner != p.owner || t->model != p.model
+            || c->exp_level != p.level || c->max_health != p.maxhp) {
+            duel_batch_fail("principal_identity_changed"); return;
+        }
+        ++live; survivor = owner; hp = t->health;
+    }
+    if (!duel_batch.first && live < 2) duel_batch.first = duel_batch.count;
+    const char *reason = NULL;
+    int winner = -1;
+    if (!duel_batch.first && duel_batch.count == duel_batch.horizon) reason = "living_horizon";
+    else if (duel_batch.first && live == 0) reason = "both_removed";
+    else if (duel_batch.first && duel_batch.count == duel_batch.first + 100) {
+        if (live != 1) { duel_batch_fail("principal_reappeared"); return; }
+        if (hp < 0) reason = "lethal_hp_at_deadline";
+        else { reason = "survived_100"; winner = survivor; }
+    }
+    if (!reason) return;
+    fprintf(duel_batch.result,"end,%lu,%lu,%s,%d\n",duel_batch.count,duel_batch.first,reason,winner);
+    if (fclose(duel_batch.result) != 0) ERRORLOG("Duel batch result close failed");
+    duel_batch.result = NULL;
+    duel_batch.done = true;
+}
+
 void update(void)
 {
     struct PlayerInfo *player;
@@ -2696,7 +2847,9 @@ void update(void)
         update_creature_pool_state();
         if ((get_gameturn() & 0x01) != 0)
             update_animating_texture_maps();
+        if (!duel_batch_begin()) return;
         update_things();
+        duel_batch_after_world();
         process_rooms();
         process_dungeons();
         update_research();
@@ -2726,6 +2879,7 @@ void update(void)
         creature_stats_debug_dump();
 #endif
         game.play_gameturn++;
+        if (duel_batch.done) exit_keeper = true;
     }
 
     message_update();
@@ -3585,9 +3739,17 @@ void keeper_gameplay_loop(void)
         frametime_start_measurement(Frametime_FullFrame);
         if (frametime_enabled())
             framerate_measurement_capture(Framerate_FullFrame);
+        // Batch fast mode only: one normal logic update per iteration, no wall-clock
+        // wait or drawing. Matched-seed normal/fast pilot is mandatory before use.
+        const char *batch_fast = getenv("KEEPERFX_DUEL_FAST");
+        const bool fast = duel_batch_requested() && duel_research_isolated()
+            && batch_fast && strcmp(batch_fast,"1") == 0;
+        if (fast) { game.delta_time = 1; game.process_turn_time = 1; }
         gameplay_loop_logic();
-        gameplay_loop_draw();
-        gameplay_loop_timestep();
+        if (!fast && (!duel_batch_requested() || !exit_keeper)) {
+            gameplay_loop_draw();
+            gameplay_loop_timestep();
+        }
 
         frametime_end_measurement(Frametime_FullFrame);
     } // end while
