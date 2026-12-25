@@ -43,6 +43,7 @@ struct Thing *create_creature_at_entrance(struct Room * room, ThingModel crtr_ki
 TbBool remove_creature_from_generate_pool(ThingModel crtr_kind);
 TbBool evolution_target_allowed(const struct Dungeon *dungeon, ThingModel target);
 TbBool evolution_creature_allowed(const struct Thing *creature, ThingModel target);
+TbBool evolution_random_target_eligible(ThingModel source, ThingModel target);
 TbBool creature_will_generate_for_dungeon(const struct Dungeon * dungeon, ThingModel crtr_kind);
 int64_t computer_current_portal_recruits(const struct Dungeon *dungeon);
 long count_player_available_creatures_of_model(PlayerNumber plyr_idx, ThingModel crtr_kind);

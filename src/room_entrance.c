@@ -242,6 +242,35 @@ static TbBool evolution_model_valid(ThingModel model)
     return model > 0 && model < CREATURE_TYPES_MAX && model < game.conf.crtr_conf.model_count;
 }
 
+// Availability belongs to the map, not to the evolving creature's owner.
+// Read the live script-controlled flags, including slots of defeated players.
+// Do not require a portal, a pool entry, or a currently active player.
+static TbBool evolution_model_available_on_map(ThingModel model)
+{
+    if (!evolution_model_valid(model))
+        return false;
+    for (PlayerNumber owner = 0; owner < DUNGEONS_COUNT; ++owner)
+    {
+        const struct Dungeon *dungeon = get_dungeon(owner);
+        if (!dungeon_invalid(dungeon) && dungeon->creature_allowed[model])
+            return true;
+    }
+    return false;
+}
+
+// Legacy random GrowUp uses the same map gate as named evolution, while
+// retaining the original faction and non-digger eligibility restrictions.
+TbBool evolution_random_target_eligible(ThingModel source, ThingModel target)
+{
+    if (!evolution_model_valid(source) || source == target || !evolution_model_available_on_map(target))
+        return false;
+    const unsigned long flags = creature_stats_get(target)->model_flags;
+    const unsigned long source_flags = creature_stats_get(source)->model_flags;
+    if (flags & (CMF_IsSpectator | CMF_IsSpecDigger | CMF_IsDiggingCreature))
+        return false;
+    return (flags & CMF_IsEvil) == (source_flags & CMF_IsEvil);
+}
+
 static ThingModel evolution_line_key(const struct Thing *creature)
 {
     const struct CreatureControl *cctrl = creature_control_get_from_thing(creature);
@@ -272,8 +301,8 @@ static int64_t evolution_edge_remaining(const struct Dungeon *dungeon, ThingMode
     const int32_t ratio = get_creature_evolution_ratio(source);
     const TbBool same_tier = creature_stats_get(source)->grow_up_level == 1;
     const ThingModel target_line = same_tier && source_line == 0 ? source : source_line;
-    // CreatureAvailable gates portal recruitment, not GrowUp.
-    // The portal caller checks creature_allowed before applying this quota.
+    // Portal and GrowUp callers apply their distinct availability gates
+    // before evaluating this shared quota.
 
     TbBool descendant[CREATURE_TYPES_MAX] = {0};
     // For an L10 -> L1 edge, descendants continue to occupy its quota even
@@ -347,10 +376,25 @@ TbBool evolution_target_allowed(const struct Dungeon *dungeon, ThingModel target
 // GrowUp and training must use the actual individual, not a portal candidate.
 TbBool evolution_creature_allowed(const struct Thing *creature, ThingModel target)
 {
-    if (thing_is_invalid(creature) || !evolution_model_valid(creature->model) || !evolution_model_valid(target))
+    if (thing_is_invalid(creature) || !evolution_model_valid(creature->model))
         return false;
     const struct Dungeon *dungeon = get_dungeon(creature->owner);
     if (dungeon_invalid(dungeon) || creature_stats_get(creature->model)->grow_up != target)
+        return false;
+    // Legacy random GrowUp has no configured edge or quota. Do not start it
+    // unless at least one of its possible results is enabled on this map.
+    if (target == CREATURE_NOT_A_DIGGER)
+    {
+        if (get_creature_evolution_ratio(creature->model) > 0)
+            return false;
+        for (ThingModel model = 1; evolution_model_valid(model); ++model)
+        {
+            if (evolution_random_target_eligible(creature->model, model))
+                return true;
+        }
+        return false;
+    }
+    if (!evolution_model_available_on_map(target))
         return false;
     if (get_creature_evolution_ratio(creature->model) <= 0)
         return true;

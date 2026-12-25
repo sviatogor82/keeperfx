@@ -6482,7 +6482,7 @@ long update_creature_levels(struct Thing *thing)
     if (cctrl->exp_level + 1 >= CREATURE_MAX_LEVEL)
     {
         const struct CreatureModelConfig *cfg = creature_stats_get_from_thing(thing);
-        if (get_creature_evolution_ratio(thing->model) > 0 && cfg->grow_up > 0)
+        if (cfg->grow_up > 0)
         {
             const struct Dungeon *dungeon = get_dungeon(thing->owner);
             if (dungeon_invalid(dungeon) || dungeon->creature_max_level[thing->model] <= cctrl->exp_level ||
@@ -7837,47 +7837,27 @@ ThingModel get_random_creature_kind_with_model_flags(unsigned long model_flags)
  * Appropriate means evil and good creatures randomise within their respective classes. */
 ThingModel get_random_appropriate_creature_kind(ThingModel original_model)
 {
-    struct CreatureModelConfig *newconf;
-    struct CreatureModelConfig *oldconf = creature_stats_get(original_model);
-    ThingModel random_model;
-    while (true)
+    ThingModel eligible[CREATURE_TYPES_MAX];
+    int count = 0;
+    for (ThingModel model = 1; model < CREATURE_TYPES_MAX && model < game.conf.crtr_conf.model_count; ++model)
     {
-        random_model = GAME_RANDOM(game.conf.crtr_conf.model_count) + 1;
-        // Exclude out-of-bounds model number.
-        if (random_model >= game.conf.crtr_conf.model_count)
-        {
-            continue;
-        }
-        // Exclude same creature kind, spectators and diggers.
-        newconf = creature_stats_get(random_model);
-        if ((random_model == original_model) || (any_flag_is_set(newconf->model_flags, (CMF_IsSpectator|CMF_IsSpecDigger|CMF_IsDiggingCreature))))
-        {
-            continue;
-        }
-        // Evil randomise into evil, good randomise into good.
-        if ((flag_is_set(newconf->model_flags, CMF_IsEvil)) && (flag_is_set(oldconf->model_flags, CMF_IsEvil)))
-        {
-            break;
-        }
-        if ((!flag_is_set(newconf->model_flags, CMF_IsEvil)) && (!flag_is_set(oldconf->model_flags, CMF_IsEvil)))
-        {
-            break;
-        }
+        if (evolution_random_target_eligible(original_model, model))
+            eligible[count++] = model;
     }
-    return random_model;
+    if (count == 0)
+        return 0;
+    return eligible[GAME_RANDOM(count)];
 }
 
 TbBool grow_up_creature(struct Thing *thing, ThingModel grow_up_model, CrtrExpLevel grow_up_level)
 {
-    if (get_creature_evolution_ratio(thing->model) > 0)
-    {
-        const struct Dungeon *dungeon = get_dungeon(thing->owner);
-        if (dungeon_invalid(dungeon) || !evolution_creature_allowed(thing, grow_up_model))
-            return false;
-    }
+    if (!evolution_creature_allowed(thing, grow_up_model))
+        return false;
     if (grow_up_model == CREATURE_NOT_A_DIGGER)
     {
         grow_up_model = get_random_appropriate_creature_kind(thing->model);
+        if (grow_up_model == 0)
+            return false;
     }
     if (!creature_count_below_map_limit(1))
     {
