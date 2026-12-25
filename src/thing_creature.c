@@ -2596,7 +2596,7 @@ static int duel_research_isolated(void)
     const char *enabled = getenv("KEEPERFX_DUEL_ISOLATED");
     return enabled && enabled[0] == '1' && enabled[1] == '\0'
         && game.game_kind == GKind_LocalGame
-        && game.loaded_level_number >= 9201 && game.loaded_level_number <= 9212;
+        && game.loaded_level_number >= 9201 && game.loaded_level_number <= 9216;
 }
 
 TngUpdateRet process_creature_state(struct Thing *thing)
@@ -4233,7 +4233,15 @@ long creature_instance_has_reset(const struct Thing *thing, long inst_idx)
     long ritime;
     const struct CreatureControl* cctrl = creature_control_get_from_thing(thing);
     const struct InstanceInfo* inst_inf = creature_instance_info_get(inst_idx);
-    long delta = (long)get_gameturn() - (long)cctrl->instance_use_turn[inst_idx];
+    /* Diagnostic-only pre-aged timestamp, set once for the two principals.
+     * Explicit handling also works on hosts with 64-bit long. Normal casts
+     * replace the timestamp and follow the unchanged cooldown calculation. */
+    long delta;
+    if (cctrl->instance_use_turn[inst_idx] == (uint32_t)(0u - 10000u)
+        && duel_research_isolated())
+        delta = (long)get_gameturn() + 10000L;
+    else
+        delta = (long)get_gameturn() - (long)cctrl->instance_use_turn[inst_idx];
     if ((thing->alloc_flags & TAlF_IsControlled) != 0)
     {
         ritime = inst_inf->fp_reset_time + cctrl->inst_total_turns - cctrl->inst_action_turns;

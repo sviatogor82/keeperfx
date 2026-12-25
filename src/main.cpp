@@ -2666,7 +2666,7 @@ static int duel_research_isolated(void)
     const char *enabled = getenv("KEEPERFX_DUEL_ISOLATED");
     return enabled && enabled[0] == '1' && enabled[1] == '\0'
         && game.game_kind == GKind_LocalGame
-        && game.loaded_level_number >= 9201 && game.loaded_level_number <= 9212;
+        && game.loaded_level_number >= 9201 && game.loaded_level_number <= 9216;
 }
 
 /* Optional batch controller. One local fixture per fresh process. The V1 trace
@@ -2764,6 +2764,30 @@ static bool duel_batch_begin(void)
     if (n != 2 || !players_are_enemies(0,1) || !players_are_enemies(1,0)) {
         duel_batch_fail("initial_creatures_or_hostility"); return false;
     }
+    /* R3 validation: symmetric, full-health principals with all learned
+     * instances ready. No pre-cast and no change to subsequent cooldowns. */
+    if (game.conf.crtr_conf.instances_count <= 1 || game.conf.crtr_conf.instances_count > INSTANCE_TYPES_MAX) {
+        duel_batch_fail("invalid_instance_count"); return false;
+    }
+    for (int owner = 0; owner < 2; ++owner) {
+        struct Thing *t = thing_get(duel_batch.principal[owner].index);
+        const struct Thing *opponent = thing_get(duel_batch.principal[1-owner].index);
+        struct CreatureControl *c = creature_control_get_from_thing(t);
+        if (c->instance_id != CrInst_NULL || c->spell_flags != 0 || c->inst_turn != 0) {
+            duel_batch_fail("initial_instance_or_spell"); return false;
+        }
+        t->move_angle_xy = get_angle_xy_to(&t->mappos, &opponent->mappos);
+        unsigned ready = 0;
+        for (int i = 1; i < game.conf.crtr_conf.instances_count; ++i) {
+            c->instance_use_turn[i] = (uint32_t)(0u - 10000u);
+            if (!creature_instance_is_available(t, i)) continue;
+            if (!creature_instance_has_reset(t, i)) {
+                duel_batch_fail("initial_instance_not_ready"); return false;
+            }
+            ++ready;
+        }
+        if (!ready) { duel_batch_fail("no_initial_instances"); return false; }
+    }
     duel_batch.seed = (uint32_t)seed;
     duel_batch.horizon = (unsigned long)horizon;
     duel_batch.fast = fast[0] == '1';
@@ -2774,10 +2798,19 @@ static bool duel_batch_begin(void)
     game.player_random_seed = duel_batch.seed * 9473u + 9479u;
     game.unsync_random_seed = duel_batch.seed * 9007u + 9011u;
     game.sound_random_seed = duel_batch.seed * 7919u + 7927u;
-    fprintf(duel_batch.result,"V,1\nstart,%d,%u,%lu,%d,%u,%u\n",
+    fprintf(duel_batch.result,"V,2\nstart,%d,%u,%lu,%d,%u,%u\n",
         (int)game.loaded_level_number,(unsigned)duel_batch.seed,duel_batch.horizon,
         (int)duel_batch.fast,(unsigned)thing_get(duel_batch.principal[0].index)->random_seed,
         (unsigned)thing_get(duel_batch.principal[1].index)->random_seed);
+    for (int owner = 0; owner < 2; ++owner) {
+        const struct Thing *t = thing_get(duel_batch.principal[owner].index);
+        fprintf(duel_batch.result,"ready,%d",owner);
+        for (int i = 1; i < game.conf.crtr_conf.instances_count; ++i) {
+            if (creature_instance_is_available(t, i) && creature_instance_has_reset(t, i))
+                fprintf(duel_batch.result,",%d",i);
+        }
+        fputc('\n',duel_batch.result);
+    }
     fflush(duel_batch.result);
     duel_batch.started = true;
     return true;

@@ -1128,7 +1128,7 @@ static int duel_research_isolated(void)
     const char *enabled = getenv("KEEPERFX_DUEL_ISOLATED");
     return enabled && enabled[0] == '1' && enabled[1] == '\0'
         && game.game_kind == GKind_LocalGame
-        && game.loaded_level_number >= 9201 && game.loaded_level_number <= 9212;
+        && game.loaded_level_number >= 9201 && game.loaded_level_number <= 9216;
 }
 
 static void duel_research_context(void)
