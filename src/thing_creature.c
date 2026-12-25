@@ -7872,8 +7872,7 @@ TbBool grow_up_creature(struct Thing *thing, ThingModel grow_up_model, CrtrExpLe
     if (get_creature_evolution_ratio(thing->model) > 0)
     {
         const struct Dungeon *dungeon = get_dungeon(thing->owner);
-        if (dungeon_invalid(dungeon) || !evolution_creature_allowed(thing, grow_up_model) ||
-            !dungeon->creature_allowed[grow_up_model])
+        if (dungeon_invalid(dungeon) || !evolution_creature_allowed(thing, grow_up_model))
             return false;
     }
     if (grow_up_model == CREATURE_NOT_A_DIGGER)

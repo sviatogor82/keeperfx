@@ -272,8 +272,8 @@ static int64_t evolution_edge_remaining(const struct Dungeon *dungeon, ThingMode
     const int32_t ratio = get_creature_evolution_ratio(source);
     const TbBool same_tier = creature_stats_get(source)->grow_up_level == 1;
     const ThingModel target_line = same_tier && source_line == 0 ? source : source_line;
-    if (!dungeon->creature_allowed[target])
-        return false;
+    // CreatureAvailable gates portal recruitment, not GrowUp.
+    // The portal caller checks creature_allowed before applying this quota.
 
     TbBool descendant[CREATURE_TYPES_MAX] = {0};
     // For an L10 -> L1 edge, descendants continue to occupy its quota even
