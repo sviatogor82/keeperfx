@@ -18,6 +18,8 @@
 /******************************************************************************/
 #include "pre_inc.h"
 #include "thing_list.h"
+#include <stdio.h>
+#include <stdlib.h>
 
 #include "bflib_basics.h"
 #include "bflib_math.h"
@@ -39,6 +41,8 @@
 #include "power_hand.h"
 #include "magic_powers.h"
 #include "map_utils.h"
+#include "map_columns.h"
+#include "slab_data.h"
 #include "config_creature.h"
 #include "config_magic.h"
 #include "creature_states.h"
@@ -1116,8 +1120,90 @@ unsigned long update_creatures_not_in_list(void)
   return k;
 }
 
+
+/* Optional local duel research capture. No game state writes or RNG draws. */
+/* Optional, isolated duel fixture only; not a normal gameplay rule. */
+static int duel_research_isolated(void)
+{
+    const char *enabled = getenv("KEEPERFX_DUEL_ISOLATED");
+    return enabled && enabled[0] == '1' && enabled[1] == '\0'
+        && game.game_kind == GKind_LocalGame
+        && game.loaded_level_number >= 9201 && game.loaded_level_number <= 9212;
+}
+
+static void duel_research_context(void)
+{
+    const char *path = getenv("KEEPERFX_DUEL_CONTEXT");
+    if (!path || !*path) return;
+    FILE *f = fopen(path, "wb");
+    if (!f) return;
+    fprintf(f, "V,1\nG,%d,%d,%d,%d,%d,%d,%d,%d,%lu\n",
+        (int)game.loaded_level_number, (int)game.game_kind,
+        duel_research_isolated(), (int)player_exists(get_player(0)),
+        (int)player_exists(get_player(1)), (int)players_are_enemies(0,1),
+        (int)players_are_enemies(1,0),
+        !!(game.view_mode_flags & GNFldD_ComputerPlayerProcessing), (unsigned long)game.play_gameturn);
+    for (int y = 119; y <= 135; ++y) {
+        for (int x = 119; x <= 135; ++x) {
+            const struct Map *blk = get_map_block_at(x,y);
+            const struct SlabMap *slab = get_slabmap_for_subtile(x,y);
+            fprintf(f, "S,%d,%d,%d,%d,%d\n", x,y,(int)slab->kind,
+                !!(blk->flags & SlbAtFlg_Blocking), (int)get_map_floor_height(blk));
+        }
+    }
+    fputs("Z,289\n", f);
+    fclose(f);
+}
+
+static void duel_research_capture(const char *phase)
+{
+    static FILE *out = NULL;
+    static int initialized = 0;
+    if (!initialized) {
+        const char *path = getenv("KEEPERFX_DUEL_TRACE");
+        initialized = 1;
+        if (path && *path) {
+            out = fopen(path, "wb");
+            if (out) { fputs("V,1\n", out); duel_research_context(); }
+        }
+    }
+    if (!out) return;
+    const unsigned long tick = (unsigned long)game.play_gameturn;
+    unsigned long count = 0;
+    fprintf(out, "T,%lu,%s\n", tick, phase);
+    for (int i = 1; i < (THINGS_COUNT); ++i) {
+        const struct Thing *t = thing_get(i);
+        if (!thing_exists(t)) continue;
+        if (t->class_id == TCls_Creature) {
+            const struct CreatureControl *c = creature_control_get_from_thing(t);
+            if (creature_control_invalid(c)) {
+                fprintf(out, "X,%d\n", i);
+                ++count;
+                continue;
+            }
+            fprintf(out, "C,%d,%ld,%d,%d,%d,%ld,%ld,%ld,%ld,%ld,%d,%d,%lu,%d,%d,%d,%d\n",
+                i, (long)t->creation_turn, (int)t->owner, (int)t->model,
+                (int)c->exp_level + 1, (long)t->health, (long)c->max_health,
+                (long)t->mappos.x.val, (long)t->mappos.y.val, (long)t->mappos.z.val,
+                (int)c->instance_id, (int)c->inst_turn, (unsigned long)c->spell_flags,
+                (int)c->targtng_idx, (int)t->active_state, (int)t->next_of_class,
+                (int)t->move_angle_xy);
+            ++count;
+        } else if (t->class_id == TCls_Shot || t->class_id == TCls_Effect) {
+            fprintf(out, "O,%d,%ld,%d,%d,%d,%d,%ld,%ld,%ld,%ld\n",
+                i, (long)t->creation_turn, (int)t->class_id, (int)t->owner,
+                (int)t->model, (int)t->parent_idx, (long)t->health,
+                (long)t->mappos.x.val, (long)t->mappos.y.val, (long)t->mappos.z.val);
+            ++count;
+        }
+    }
+    fprintf(out, "Z,%lu,%s,%lu\n", tick, phase, count);
+    fflush(out);
+}
+
 void update_things(void)
 {
+    duel_research_capture("pre");
     SYNCDBG(7,"Starting");
     optimised_lights = 0;
     total_lights = 0;
@@ -1135,6 +1221,7 @@ void update_things(void)
     update_things_sounds_in_list(&game.thing_lists[TngList_AmbientSnds]);
     update_cave_in_things();
     game.map_changed_for_navigation = 0;
+    duel_research_capture("post");
     SYNCDBG(9,"Finished");
 }
 

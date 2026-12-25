@@ -18,6 +18,7 @@
 /******************************************************************************/
 #include "pre_inc.h"
 #include <assert.h>
+#include <stdlib.h>
 
 #include "thing_creature.h"
 #include "volley_timing.h"
@@ -2589,6 +2590,15 @@ static void process_automatic_disease_treatment(struct Thing *thing)
         cctrl->creature_control_flags |= CCFlg_DiseaseTreatment;
 }
 
+/* Optional, isolated duel fixture only; not a normal gameplay rule. */
+static int duel_research_isolated(void)
+{
+    const char *enabled = getenv("KEEPERFX_DUEL_ISOLATED");
+    return enabled && enabled[0] == '1' && enabled[1] == '\0'
+        && game.game_kind == GKind_LocalGame
+        && game.loaded_level_number >= 9201 && game.loaded_level_number <= 9212;
+}
+
 TngUpdateRet process_creature_state(struct Thing *thing)
 {
     SYNCDBG(19,"Starting for %s index %d owned by player %d",thing_model_name(thing),(int)thing->index,(int)thing->owner);
@@ -2596,11 +2606,13 @@ TngUpdateRet process_creature_state(struct Thing *thing)
     struct CreatureControl* cctrl = creature_control_get_from_thing(thing);
     unsigned long model_flags = get_creature_model_flags(thing);
 
-    if ((cctrl->creature_control_flags & CCFlg_DiseaseTreatment)
-        && creature_is_doing_temple_pray_activity(thing) && !disease_treatment_blocked(thing))
-        process_creature_hunger(thing);
-    else
-        process_person_moods_and_needs(thing);
+    if (!duel_research_isolated()) {
+        if ((cctrl->creature_control_flags & CCFlg_DiseaseTreatment)
+            && creature_is_doing_temple_pray_activity(thing) && !disease_treatment_blocked(thing))
+            process_creature_hunger(thing);
+        else
+            process_person_moods_and_needs(thing);
+    }
     if (creature_available_for_combat_this_turn(thing))
     {
         TbBool fighting = creature_look_for_combat(thing);

@@ -12,6 +12,7 @@
  */
 /******************************************************************************/
 #include "pre_inc.h"
+#include <stdlib.h>
 
 #include "platform.h"
 #include "keeperfx.hpp"
@@ -2657,6 +2658,15 @@ void update_global_lighting()
     }
 }
 
+/* Optional, isolated duel fixture only; not a normal gameplay rule. */
+static int duel_research_isolated(void)
+{
+    const char *enabled = getenv("KEEPERFX_DUEL_ISOLATED");
+    return enabled && enabled[0] == '1' && enabled[1] == '\0'
+        && game.game_kind == GKind_LocalGame
+        && game.loaded_level_number >= 9201 && game.loaded_level_number <= 9212;
+}
+
 void update(void)
 {
     struct PlayerInfo *player;
@@ -2696,7 +2706,7 @@ void update(void)
         process_level_script();
         process_fx_lines();
         lua_on_game_tick();
-        if ((game.view_mode_flags & GNFldD_ComputerPlayerProcessing) != 0)
+        if (!duel_research_isolated() && (game.view_mode_flags & GNFldD_ComputerPlayerProcessing) != 0)
             process_computer_players2();
         process_players();
         process_action_points();
