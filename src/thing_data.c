@@ -47,15 +47,77 @@ TbBool is_non_synchronized_thing_class(unsigned char class_id)
     return (class_id == TCls_EffectElem) || (class_id == TCls_AmbientSnd) || (class_id == TCls_Effect);
 }
 
+// The class list inserts at its head. Its tail is the oldest surviving element.
+// This cache is not serialized: validate it on every use, including after loading.
+static ThingIndex oldest_effect_hint;
+static TbBool is_replaceable_effect(const struct Thing *effect)
+{
+    return thing_exists(effect) && effect->index >= SYNCED_THINGS_COUNT
+        && effect->class_id == TCls_EffectElem
+        && (effect->alloc_flags & TAlF_IsInStrucList) != 0;
+}
+
 static struct Thing *get_oldest_replaceable_effect(void)
 {
-    if (game.thing_lists[TngList_EffectElems].index > 0) {
-        struct Thing *old_effect = thing_get(game.thing_lists[TngList_EffectElems].index);
-        if (!thing_is_invalid(old_effect)) {
-            return old_effect;
+    ThingIndex head = game.thing_lists[TngList_EffectElems].index;
+    if (head == 0) {
+        oldest_effect_hint = 0;
+        return INVALID_THING;
+    }
+    if (oldest_effect_hint >= SYNCED_THINGS_COUNT && oldest_effect_hint < THINGS_COUNT) {
+        struct Thing *tail = thing_get(oldest_effect_hint);
+        if (is_replaceable_effect(tail) && tail->next_of_class == 0) {
+            if (tail->prev_of_class == 0) {
+                if (tail->index == head) return tail;
+            } else {
+                struct Thing *prev = thing_get(tail->prev_of_class);
+                if (is_replaceable_effect(prev) && prev->next_of_class == tail->index) return tail;
+            }
         }
     }
+    // Recover from a stale hint (natural expiry, reload, or reset).
+    ThingIndex idx = head;
+    ThingIndex prev_idx = 0;
+    for (unsigned int visited = 0; idx != 0 && visited < UNSYNCED_THINGS_COUNT; ++visited) {
+        struct Thing *effect = thing_get(idx);
+        if (!is_replaceable_effect(effect) || effect->prev_of_class != prev_idx) break;
+        if (effect->next_of_class == 0) {
+            oldest_effect_hint = idx;
+            return effect;
+        }
+        prev_idx = idx;
+        idx = effect->next_of_class;
+    }
+    oldest_effect_hint = 0;
     return INVALID_THING;
+}
+
+// Diagnostics only: no saved state, game logic or RNG changes. Report high-water
+// thresholds once per process; report saturation at most once per 256 game turns.
+static unsigned int effect_pool_high_water;
+static GameTurn effect_pool_last_full_turn;
+static TbBool effect_pool_full_reported;
+static void record_effect_pool_usage(void)
+{
+    unsigned int used = UNSYNCED_THINGS_COUNT - game.unsynced_free_things_count;
+    if (used > effect_pool_high_water) {
+        unsigned int previous = effect_pool_high_water;
+        effect_pool_high_water = used;
+        if (used >= UNSYNCED_THINGS_COUNT * 3 / 4 &&
+            (previous < UNSYNCED_THINGS_COUNT * 3 / 4 || used / 1024 > previous / 1024)) {
+            SYNCLOG("Unsynced pool high water: %u/%d", used, UNSYNCED_THINGS_COUNT);
+        }
+    }
+}
+
+static void report_effect_pool_full(void)
+{
+    GameTurn now = get_gameturn();
+    if (!effect_pool_full_reported || now < effect_pool_last_full_turn || now - effect_pool_last_full_turn >= 256) {
+        effect_pool_full_reported = true;
+        effect_pool_last_full_turn = now;
+        WARNLOG("Unsynced pool exhausted (%d slots); attempting oldest-particle replacement", UNSYNCED_THINGS_COUNT);
+    }
 }
 
 // Remove a thing index from the free list stack and return it so it can be used right now
@@ -113,15 +175,23 @@ struct Thing *allocate_free_thing_structure_f(unsigned char class_id, const char
 {
     if (is_non_synchronized_thing_class(class_id)) {
         if (game.unsynced_free_things_count == 0) {
-            // No free slots - try deleting old effect and search again
+            report_effect_pool_full();
             struct Thing *old_effect = get_oldest_replaceable_effect();
-            if (old_effect != INVALID_THING) {
-                delete_thing_structure(old_effect, 0);
-                return allocate_free_thing_structure_f(class_id, func_name);
+            if (old_effect == INVALID_THING) {
+                erstat_inc(ESE_NoFreeUnsyncedThings);
+                return INVALID_THING;
             }
-            return INVALID_THING;
+            // Cache the next-oldest element before deleting the current tail.
+            oldest_effect_hint = old_effect->prev_of_class;
+            delete_thing_structure(old_effect, 0);
+            if (game.unsynced_free_things_count == 0) {
+                erstat_inc(ESE_NoFreeUnsyncedThings);
+                return INVALID_THING;
+            }
         }
-        return allocate_thing(ThingAllocation_Unsynced, func_name);
+        struct Thing *thing = allocate_thing(ThingAllocation_Unsynced, func_name);
+        if (thing != INVALID_THING) record_effect_pool_usage();
+        return thing;
     } else {
         return allocate_thing(ThingAllocation_Synced, func_name);
     }
@@ -135,6 +205,7 @@ TbBool i_can_allocate_free_thing_structure(unsigned char class_id)
             return true;
         }
         // No free slots - check if we can delete an old effect to make room
+        report_effect_pool_full();
         if (get_oldest_replaceable_effect() != INVALID_THING) {
             return true;
         }
