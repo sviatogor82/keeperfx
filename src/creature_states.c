@@ -4892,6 +4892,10 @@ TbBool cleanup_current_thing_state(struct Thing *creatng)
     {
         clear_creature_instance(creatng);
     }
+    struct CreatureControl *prayer = creature_control_get_from_thing(creatng);
+    if (!creature_control_invalid(prayer) &&
+        (prayer->creature_control_flags & CCFlg_TemplePrayerRegistered))
+        remove_creature_from_work_room(creatng);
     return true;
 }
 
@@ -4994,25 +4998,21 @@ short set_start_state_f(struct Thing *thing,const char *func_name)
         (int)thing->index,(int)thing->owner,creature_state_code_name(thing->active_state),creature_state_code_name(thing->continue_state));
     if ((thing->alloc_flags & TAlF_IsControlled) != 0)
     {
-        cleanup_current_thing_state(thing);
         initialise_thing_state(thing, CrSt_ManualControl);
         return thing->active_state;
     }
     if (creature_under_spell_effect(thing, CSAfF_Chicken))
     {
-        cleanup_current_thing_state(thing);
         initialise_thing_state(thing, CrSt_CreaturePretendChickenSetupMove);
         return thing->active_state;
     }
     if (creature_under_spell_effect(thing, CSAfF_Timebomb))
     {
-        cleanup_current_thing_state(thing);
         initialise_thing_state(thing, CrSt_Timebomb);
         return thing->active_state;
     }
     if (is_neutral_thing(thing))
     {
-        cleanup_current_thing_state(thing);
         initialise_thing_state(thing, CrSt_CreatureDormant);
         return thing->active_state;
     }
@@ -5020,7 +5020,6 @@ short set_start_state_f(struct Thing *thing,const char *func_name)
     {
         crconf = creature_stats_get_from_thing(thing);
         i = crconf->good_start_state;
-        cleanup_current_thing_state(thing);
         initialise_thing_state(thing, i);
         return thing->active_state;
     }
@@ -5028,7 +5027,6 @@ short set_start_state_f(struct Thing *thing,const char *func_name)
     // For creatures which do not have corresponding player
     if (!player_exists(player))
     {
-        cleanup_current_thing_state(thing);
         initialise_thing_state(thing, CrSt_CreatureDormant);
         return thing->active_state;
     }
@@ -5037,14 +5035,12 @@ short set_start_state_f(struct Thing *thing,const char *func_name)
         // TODO: Correctly deal with possession of creatures not owned by the player
         if (!creature_is_for_dungeon_diggers_list(thing))
         {
-            cleanup_current_thing_state(thing);
             initialise_thing_state(thing, CrSt_LeavesBecauseOwnerLost);
             return thing->active_state;
         }
     }
     crconf = creature_stats_get_from_thing(thing);
     i = crconf->evil_start_state;
-    cleanup_current_thing_state(thing);
     initialise_thing_state(thing, i);
     return thing->active_state;
 }

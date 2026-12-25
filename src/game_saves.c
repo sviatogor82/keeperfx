@@ -28,6 +28,7 @@
 #include "config.h"
 #include "config_campaigns.h"
 #include "config_creature.h"
+#include "creature_states_pray.h"
 #include "config_compp.h"
 #include "custom_sprites.h"
 #include "front_simple.h"
@@ -410,6 +411,7 @@ TbBool load_game(long slot_num)
     LbFileClose(fh);
     snprintf(game.campaign_fname, sizeof(game.campaign_fname), "%s", campaign.fname);
     reinit_level_after_load();
+    rebuild_temple_prayer_counts();
     initialize_packet_history();
     clear_packets();
     process_pause_packet(0, 0);

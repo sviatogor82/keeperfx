@@ -431,6 +431,8 @@ TbResult game_action(PlayerNumber plyr_idx, unsigned short gaction, KeepPwrLevel
 TbResult try_game_action(struct Computer2 *comp, PlayerNumber plyr_idx, unsigned short gaction, KeepPwrLevel power_level,
     MapSubtlCoord stl_x, MapSubtlCoord stl_y, unsigned short param1, unsigned short param2)
 {
+    if (comp->tasks_did == 0)
+        return Lb_FAIL;
     TbResult result;
     result = game_action(plyr_idx, gaction, power_level, stl_x, stl_y, param1, param2);
     if (result > Lb_OK) {
@@ -635,6 +637,8 @@ TbBool thing_is_in_computer_power_hand_list(const struct Thing *thing, PlayerNum
  */
 short computer_dump_held_things_on_map(struct Computer2 *comp, struct Thing *droptng, struct Coord3d *pos, CrtrStateId target_state)
 {
+    if (comp->tasks_did == 0)
+        return 0;
     if (thing_is_creature(droptng) && (droptng->active_state == CrSt_CreatureUnconscious)) {
         WARNLOG("The %s Held By computer is unconscious", creature_code_name(droptng->model));
     }
@@ -695,6 +699,8 @@ short computer_dump_held_things_on_map(struct Computer2 *comp, struct Thing *dro
 
 long computer_place_thing_in_power_hand(struct Computer2 *comp, struct Thing *thing, struct Coord3d *pos)
 {
+    if (comp->tasks_did == 0)
+        return 0;
     SYNCDBG(9,"Player %d picks %s index %d",(int)comp->dungeon->owner,thing_model_name(thing),(int)thing->index);
     if (!can_thing_be_picked_up_by_player(thing, comp->dungeon->owner)) {
         ERRORLOG("Computer tries to pick up %s index %d which is not pickable", thing_model_name(thing),(int)thing->index);
@@ -1383,7 +1389,8 @@ long task_place_room(struct Computer2 *comp, struct ComputerTask *ctask)
         if (ctask->dig.room.spiral.steps_remaining_before_turn > 0)
         {
             if (slab_has_trap_on(subtile_slab(stl_x), subtile_slab(stl_y))) {
-                try_game_action(comp, dungeon->owner, GA_SellTrap, 0, stl_x, stl_y, 1, 0);
+                if (try_game_action(comp, dungeon->owner, GA_SellTrap, 0, stl_x, stl_y, 1, 0) > Lb_OK)
+                    return CTaskRet_Unk2; // Build this same slab on a later tick.
             }
             if (can_build_room_at_slab(dungeon->owner, rkind, subtile_slab(stl_x), subtile_slab(stl_y)))
             {

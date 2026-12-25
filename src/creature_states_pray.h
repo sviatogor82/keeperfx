@@ -38,6 +38,9 @@ CrStateRet praying_in_temple(struct Thing *thing);
 long process_temple_cure(struct Thing *thing);
 CrCheckRet process_temple_function(struct Thing *thing);
 short state_cleanup_in_temple(struct Thing *thing);
+void register_temple_prayer(struct Thing *thing);
+void unregister_temple_prayer(struct Thing *thing);
+void rebuild_temple_prayer_counts(void);
 
 short cleanup_sacrifice(struct Thing *thing);
 short creature_being_sacrificed(struct Thing *thing);

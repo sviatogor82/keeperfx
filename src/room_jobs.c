@@ -196,6 +196,9 @@ TbBool add_creature_to_work_room(struct Thing *creatng, struct Room *room, Creat
     }
     room->creatures_list = creatng->index;
     cctrl->creature_control_flags |= CCFlg_IsInRoomList;
+    if (jobpref == Job_TEMPLE_PRAY &&
+        room_still_valid_as_type_for_thing(room, get_room_role_for_job(Job_TEMPLE_PRAY), creatng))
+        register_temple_prayer(creatng);
     return true;
 }
 
@@ -209,6 +212,8 @@ TbBool remove_creature_from_specific_room(struct Thing *creatng, struct Room *ro
         ERRORLOG("Attempt to remove a creature from room, but it isn't in any");
         return false;
     }
+    if (cctrl->creature_control_flags & CCFlg_TemplePrayerRegistered)
+        jobpref = Job_TEMPLE_PRAY;
     int required_cap = get_required_room_capacity_for_job(jobpref, creatng->model);
     if (room->used_capacity >= required_cap) {
         room->used_capacity -= required_cap;
@@ -235,6 +240,7 @@ TbBool remove_creature_from_specific_room(struct Thing *creatng, struct Room *ro
             ERRORLOG("Linked list of rooms has invalid next element on thing %d",(int)creatng->index);
         }
     }
+    unregister_temple_prayer(creatng);
     cctrl->last_work_room_id = cctrl->work_room_id;
     cctrl->work_room_id = 0;
     cctrl->creature_control_flags &= ~CCFlg_IsInRoomList;
@@ -247,10 +253,14 @@ TbBool remove_creature_from_work_room(struct Thing *creatng)
 {
     struct CreatureControl* cctrl = creature_control_get_from_thing(creatng);
     if ((cctrl->creature_control_flags & CCFlg_IsInRoomList) == 0)
+    {
+        unregister_temple_prayer(creatng);
         return false;
+    }
     struct Room* room = room_get(cctrl->work_room_id);
     if (room_is_invalid(room))
     {
+        unregister_temple_prayer(creatng);
         WARNLOG("Creature had invalid room index %d",(int)cctrl->work_room_id);
         erstat_inc(ESE_BadCreatrState);
         return false;

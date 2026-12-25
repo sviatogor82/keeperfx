@@ -774,6 +774,8 @@ long computer_event_save_tortured(struct Computer2* comp, struct ComputerEvent* 
                         if (try_game_action(comp, dungeon->owner, GA_UsePwrSlap, 0, 0, 0, creatng->index, 0) > Lb_OK)
                         {
                             slapped++;
+                            if (comp->tasks_did == 0)
+                                return CTaskRet_Unk1;
                             continue;
                         }
 

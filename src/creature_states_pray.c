@@ -97,7 +97,6 @@ short at_temple(struct Thing *thing)
         set_start_state(thing);
         return 0;
     }
-    struct Dungeon* dungeon = get_dungeon(thing->owner);
     if (!add_creature_to_work_room(thing, room, Job_TEMPLE_PRAY))
     {
         output_room_message(room->owner, room->kind, OMsg_RoomTooSmall);
@@ -106,7 +105,6 @@ short at_temple(struct Thing *thing)
         return 0;
     }
     internal_set_thing_state(thing, get_continue_state_for_job(Job_TEMPLE_PRAY));
-    dungeon->creatures_praying[thing->model]++;
     cctrl->turns_at_job = 0;
     return 1;
 }
@@ -161,7 +159,11 @@ long process_temple_cure(struct Thing *creatng)
 CrCheckRet process_temple_function(struct Thing *thing)
 {
     struct Room* room = get_room_thing_is_on(thing);
-    if (!room_still_valid_as_type_for_thing(room, get_room_role_for_job(Job_TEMPLE_PRAY), thing))
+    struct CreatureControl *prayer = creature_control_get_from_thing(thing);
+    if (!(prayer->creature_control_flags & CCFlg_TemplePrayerRegistered) ||
+        !(prayer->creature_control_flags & CCFlg_IsInRoomList) ||
+        !creature_is_working_in_room(thing, room) ||
+        !room_still_valid_as_type_for_thing(room, get_room_role_for_job(Job_TEMPLE_PRAY), thing))
     {
         remove_creature_from_work_room(thing);
         set_start_state(thing);
@@ -181,17 +183,104 @@ CrCheckRet process_temple_function(struct Thing *thing)
     return CrCkRet_Available;
 }
 
+/* The room membership owns the prayer registration, not a state cleanup
+ * invocation. Room merges/splits, interrupts and repeated cleanup are safe. */
+void register_temple_prayer(struct Thing *thing)
+{
+    struct CreatureControl *cctrl = creature_control_get_from_thing(thing);
+    if (creature_control_invalid(cctrl) ||
+        !(cctrl->creature_control_flags & CCFlg_IsInRoomList) ||
+        (cctrl->creature_control_flags & CCFlg_TemplePrayerRegistered) ||
+        thing->owner >= DUNGEONS_COUNT ||
+        thing->model <= 0 || thing->model >= CREATURE_TYPES_MAX)
+        return;
+    game.dungeon[thing->owner].creatures_praying[thing->model]++;
+    cctrl->creature_control_flags |= CCFlg_TemplePrayerRegistered;
+}
+
+void unregister_temple_prayer(struct Thing *thing)
+{
+    struct CreatureControl *cctrl = creature_control_get_from_thing(thing);
+    if (creature_control_invalid(cctrl) ||
+        !(cctrl->creature_control_flags & CCFlg_TemplePrayerRegistered))
+        return;
+    cctrl->creature_control_flags &= ~CCFlg_TemplePrayerRegistered;
+    if (thing->owner >= DUNGEONS_COUNT ||
+        thing->model <= 0 || thing->model >= CREATURE_TYPES_MAX)
+        return;
+    struct Dungeon *dungeon = &game.dungeon[thing->owner];
+    if (dungeon->creatures_praying[thing->model] > 0)
+        dungeon->creatures_praying[thing->model]--;
+    else
+        ERRORLOG("Registered temple prayer has zero count: creature %d, player %d, model %d",
+            (int)thing->index, (int)thing->owner, (int)thing->model);
+}
+
+/* Reconstruct the derived counts from actual room lists after loading an old
+ * or new save. Never invent room memberships or change unrelated jobs. */
+void rebuild_temple_prayer_counts(void)
+{
+    uint16_t previous[DUNGEONS_COUNT][CREATURE_TYPES_MAX];
+    for (int p = 0; p < DUNGEONS_COUNT; ++p)
+    {
+        memcpy(previous[p], game.dungeon[p].creatures_praying, sizeof(previous[p]));
+        memset(game.dungeon[p].creatures_praying, 0, sizeof(game.dungeon[p].creatures_praying));
+    }
+    const struct StructureList *list = get_list_for_thing_class(TCls_Creature);
+    int idx = list->index;
+    for (int n = 0; idx > 0 && n < CREATURES_COUNT; ++n)
+    {
+        struct Thing *thing = thing_get(idx);
+        if (thing_is_invalid(thing)) break;
+        struct CreatureControl *cctrl = creature_control_get_from_thing(thing);
+        if (!creature_control_invalid(cctrl))
+            cctrl->creature_control_flags &= ~CCFlg_TemplePrayerRegistered;
+        idx = thing->next_of_class;
+    }
+    for (int r = 1; r < ROOMS_COUNT; ++r)
+    {
+        struct Room *room = room_get(r);
+        if (!room_exists(room) || !room_role_matches(room->kind, get_room_role_for_job(Job_TEMPLE_PRAY)))
+            continue;
+        idx = room->creatures_list;
+        for (int n = 0; idx > 0 && n < CREATURES_COUNT; ++n)
+        {
+            struct Thing *thing = thing_get(idx);
+            if (thing_is_invalid(thing) || !thing_is_creature(thing)) break;
+            struct CreatureControl *cctrl = creature_control_get_from_thing(thing);
+            if (creature_control_invalid(cctrl)) break;
+            CrtrStateId state = get_creature_state_besides_interruptions(thing);
+            if (state == CrSt_CreatureCastingPreparation)
+            {
+                state = cctrl->active_state_bkp;
+                if (state == CrSt_MoveToPosition || state == CrSt_MoveBackwardsToPosition)
+                    state = cctrl->continue_state_bkp;
+            }
+            if (state == get_continue_state_for_job(Job_TEMPLE_PRAY) &&
+                cctrl->work_room_id == room->index &&
+                (cctrl->creature_control_flags & CCFlg_IsInRoomList) &&
+                !thing_is_picked_up(thing) &&
+                room_still_valid_as_type_for_thing(room, get_room_role_for_job(Job_TEMPLE_PRAY), thing))
+                register_temple_prayer(thing);
+            idx = cctrl->next_in_room;
+        }
+    }
+    int corrected = 0;
+    int registered = 0;
+    for (int p = 0; p < DUNGEONS_COUNT; ++p)
+    {
+        for (int m = 0; m < CREATURE_TYPES_MAX; ++m)
+        {
+            registered += game.dungeon[p].creatures_praying[m];
+            if (previous[p][m] != game.dungeon[p].creatures_praying[m])
+                ++corrected;
+        }
+    }
+    SYNCLOG("Temple prayer counts rebuilt: %d registered, %d corrected counters", registered, corrected);
+}
+
 short state_cleanup_in_temple(struct Thing *creatng)
 {
-    struct Dungeon* dungeon = get_dungeon(creatng->owner);
-    if ( dungeon->creatures_praying[creatng->model] > 0 )
-    {
-       dungeon->creatures_praying[creatng->model]--;
-    }
-    else
-    {
-        ERRORLOG("No creature in temple to cleanup");
-    }
     state_cleanup_in_room(creatng);
     return 1;
 }

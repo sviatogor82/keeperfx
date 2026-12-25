@@ -556,7 +556,8 @@ void change_work_room_of_creatures_working_in_room(struct Room *wrkroom, struct 
             break;
         }
         // Per creature code
-        CreatureJob jobpref = get_job_for_creature_state(get_creature_state_besides_interruptions(thing));
+        CreatureJob jobpref = (creature_control_get_from_thing(thing)->creature_control_flags & CCFlg_TemplePrayerRegistered)
+            ? Job_TEMPLE_PRAY : get_job_for_creature_state(get_creature_state_besides_interruptions(thing));
         remove_creature_from_specific_room(thing, wrkroom, jobpref);
         add_creature_to_work_room(thing, newroom, jobpref);
         // Per creature code ends
@@ -3221,7 +3222,8 @@ void reset_creatures_rooms(struct Room *room)
                 set_start_state(thing);
             } else
             {
-                CreatureJob jobpref = get_job_for_creature_state(get_creature_state_besides_interruptions(thing));
+                CreatureJob jobpref = (cctrl->creature_control_flags & CCFlg_TemplePrayerRegistered)
+                    ? Job_TEMPLE_PRAY : get_job_for_creature_state(get_creature_state_besides_interruptions(thing));
                 remove_creature_from_specific_room(thing, room, jobpref);
                 add_creature_to_work_room(thing, nroom, jobpref);
             }

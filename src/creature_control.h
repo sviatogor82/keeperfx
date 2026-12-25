@@ -84,6 +84,7 @@ enum CreatureControlFlags {
     CCFlg_DiseaseTreatment = 0x400,
     CCFlg_DiseaseTreated = 0x800,
     CCFlg_BornAsHero    = 0x1000, // Initially created for PLAYER_GOOD.
+    CCFlg_TemplePrayerRegistered = 0x2000, // A counted temple worker; no save layout change.
     CCFlg_PoolOriginMask = CCFlg_BornAsHero | CCFlg_TempleReward,
 };
 

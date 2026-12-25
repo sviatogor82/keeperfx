@@ -1384,6 +1384,8 @@ void computer_check_events(struct Computer2 *comp)
     struct Dungeon* dungeon = comp->dungeon;
     for (long i = 0; i < COMPUTER_EVENTS_COUNT; i++)
     {
+        if (comp->tasks_did == 0)
+            break;
         struct ComputerEvent* cevent = &comp->events[i];
         if (cevent->name[0] == '\0')
             break;
@@ -1396,6 +1398,8 @@ void computer_check_events(struct Computer2 *comp)
             }
             for (long n = 0; n < EVENTS_COUNT; n++)
             {
+                if (comp->tasks_did == 0)
+                    break;
                 struct Event* event = &game.event[n];
                 if ( ((event->flags & EvF_Exists) != 0) &&
                       (event->owner == dungeon->owner) &&
@@ -1686,7 +1690,8 @@ void process_computer_player2(PlayerNumber plyr_idx)
     process_checks(comp);
     process_processes_and_task(comp);
     if (comp->tasks_did > 1) {
-        ERRORLOG("Computer player %d performed %d tasks instead of up to one",(int)plyr_idx,(int)comp->tasks_did);
+        ERRORLOG("Computer player %d has invalid remaining action budget %u",(int)plyr_idx,(unsigned int)comp->tasks_did);
+        comp->tasks_did = 0;
     }
 }
 
