@@ -8071,7 +8071,8 @@ TbBool grow_up_creature(struct Thing *thing, ThingModel grow_up_model, CrtrExpLe
 {
     if (!evolution_creature_allowed(thing, grow_up_model))
         return false;
-    if (grow_up_model == CREATURE_NOT_A_DIGGER)
+    const TbBool random_grow_up = grow_up_model == CREATURE_NOT_A_DIGGER;
+    if (random_grow_up)
     {
         grow_up_model = get_random_appropriate_creature_kind(thing->model);
         if (grow_up_model == 0)
@@ -8082,6 +8083,10 @@ TbBool grow_up_creature(struct Thing *thing, ThingModel grow_up_model, CrtrExpLe
         WARNLOG("Could not create creature to transform %s to due to creature limit", thing_model_name(thing));
         return false;
     }
+    // Roll only once per authorized named evolution, after the creature cap
+    // check. Keep the usual new level, owner and original pool lineage.
+    if (!random_grow_up)
+        grow_up_model = evolution_choose_grow_up_target(thing->model, grow_up_model);
     struct Thing *newtng = create_creature(&thing->mappos, grow_up_model, thing->owner);
     if (thing_is_invalid(newtng))
     {

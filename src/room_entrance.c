@@ -258,6 +258,33 @@ static TbBool evolution_model_available_on_map(ThingModel model)
     return false;
 }
 
+// Only these three configured GrowUp edges can cross the dragon factions.
+// This is an outcome of an already authorized evolution, not a second quota
+// check or a portal acquisition. A map-disabled result remains unavailable.
+ThingModel evolution_choose_grow_up_target(ThingModel source, ThingModel target)
+{
+    static const char *const branches[][3] = {
+        {"DRAGON",       "DRAGON_BLACK", "DRAGON_BRONZE"},
+        {"DRAGON_BLACK", "DRAGON_BLUE",  "DRAGON_SILVER"},
+        {"DRAGON_BLUE",  "DRAGON_RED",   "DRAGON_GOLD"},
+    };
+    if (!evolution_model_valid(source) || !evolution_model_valid(target))
+        return target;
+    const char *source_name = creature_code_name(source);
+    for (unsigned int i = 0; i < sizeof(branches) / sizeof(branches[0]); ++i)
+    {
+        if (strcasecmp(source_name, branches[i][0]) != 0 ||
+            target != get_id(creature_desc, branches[i][1]))
+            continue;
+        const long alternate = get_id(creature_desc, branches[i][2]);
+        if (alternate <= 0 || alternate >= CREATURE_TYPES_MAX ||
+            !evolution_model_available_on_map((ThingModel)alternate))
+            return target;
+        return GAME_RANDOM(100) < 20 ? (ThingModel)alternate : target;
+    }
+    return target;
+}
+
 // Legacy random GrowUp uses the same map gate as named evolution, while
 // retaining the original faction and non-digger eligibility restrictions.
 TbBool evolution_random_target_eligible(ThingModel source, ThingModel target)
