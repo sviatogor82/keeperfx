@@ -71,7 +71,8 @@ uint32_t ariadne_route_query_revision(void) { return route_query_revision; }
 // A bounded, shared cache of successful directional triangle searches. The
 // exact endpoint coordinates are still used by route_to_path and its funnel.
 // This state is derived from the navigation map, never serialized.
-#define ROUTE_CACHE_SETS 8192u
+// Stay within a 256 MiB budget for both cache arrays (548-byte entries).
+#define ROUTE_CACHE_SETS 122400u
 #define ROUTE_CACHE_WAYS 4u
 #define ROUTE_CACHE_TRIANGLES 128u
 struct RouteSearchKey {
@@ -1915,7 +1916,8 @@ static unsigned int route_search_bucket(const struct RouteSearchKey *k)
     for (unsigned int i = 0; i < sizeof(parts)/sizeof(parts[0]); i++)
         h = (h ^ parts[i]) * 16777619u;
     h ^= h >> 16;
-    return h & (ROUTE_CACHE_SETS - 1);
+    // Non-power-of-two set count: use the full hash and constant modulo.
+    return h % ROUTE_CACHE_SETS;
 }
 
 static TbBool route_search_key_equal(const struct RouteSearchKey *a, const struct RouteSearchKey *b)
