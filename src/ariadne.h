@@ -110,7 +110,7 @@ enum CreatureNavigationRadius {
 enum AriadneRouteFlagValues {
     AridRtF_Default   = 0x00,
     AridRtF_NoOwner   = 0x01,
-    AridRtF_Physical  = 0x02, // Query only: doors must open without being attacked.
+    AridRtF_Physical  = 0x02, // Doors must open without being attacked.
 };
 
 enum AriadneUpdateStateValues {

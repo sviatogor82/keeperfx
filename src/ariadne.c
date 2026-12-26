@@ -86,6 +86,12 @@ struct RouteSearchEntry {
 };
 static struct RouteSearchEntry route_search_cache[ROUTE_CACHE_SETS][ROUTE_CACHE_WAYS];
 static uint8_t route_search_next[ROUTE_CACHE_SETS];
+// 1.27: short-lived failures only for physical worker routes. Exact key,
+// separate bounded table; never suppress or store failures for ordinary combat.
+#define WORKER_NEGATIVE_CACHE_SIZE 4096u
+#define WORKER_NEGATIVE_CACHE_TURNS 8u
+struct WorkerNegativeRoute { struct RouteSearchKey key; GameTurn turn; TbBool valid; };
+static struct WorkerNegativeRoute worker_negative_cache[WORKER_NEGATIVE_CACHE_SIZE];
 
 // Interval counters are diagnostic only. Sample one in 64 underlying eligible
 // searches (misses), with the SDL monotonic high-resolution timer. Never time
@@ -95,7 +101,7 @@ static uint8_t route_search_next[ROUTE_CACHE_SETS];
 static struct RouteCacheStats {
     uint64_t hits, misses, bypasses, stores, evictions, stale_reuses;
     uint64_t door_rejects, failures, long_routes, revisions;
-    uint64_t timed_searches, search_counter_ticks;
+    uint64_t timed_searches, search_counter_ticks, worker_negative_hits;
 } route_cache_stats;
 static GameTurn route_cache_report_turn;
 static TbBool route_cache_report_started;
@@ -119,12 +125,12 @@ static void route_cache_report_if_due(void)
         " misses=%" PRIu64 " hit_rate=%" PRIu64 ".%" PRIu64 "%% bypass=%" PRIu64
         " stores=%" PRIu64 " evictions=%" PRIu64 " stale_reuse=%" PRIu64
         " door_rejects=%" PRIu64 " failures=%" PRIu64 " long_routes=%" PRIu64
-        " map_updates=%" PRIu64 " timed_searches=%" PRIu64 " sample_search_ms=%.3f\n",
+        " map_updates=%" PRIu64 " timed_searches=%" PRIu64 " sample_search_ms=%.3f worker_negative_hits=%" PRIu64 "\n",
         route_cache_report_turn, now, ROUTE_CACHE_SETS * ROUTE_CACHE_WAYS,
         route_cache_stats.hits, route_cache_stats.misses, hit_permille / 10, hit_permille % 10,
         route_cache_stats.bypasses, route_cache_stats.stores, route_cache_stats.evictions,
         route_cache_stats.stale_reuses, route_cache_stats.door_rejects, route_cache_stats.failures,
-        route_cache_stats.long_routes, route_cache_stats.revisions, route_cache_stats.timed_searches, sample_ms);
+        route_cache_stats.long_routes, route_cache_stats.revisions, route_cache_stats.timed_searches, sample_ms, route_cache_stats.worker_negative_hits);
     memset(&route_cache_stats, 0, sizeof(route_cache_stats));
     route_cache_report_turn = now;
 }
@@ -133,6 +139,7 @@ static void clear_route_search_cache(void)
 {
     memset(route_search_cache, 0, sizeof(route_search_cache));
     memset(route_search_next, 0, sizeof(route_search_next));
+    memset(worker_negative_cache, 0, sizeof(worker_negative_cache));
 }
 
 
@@ -1988,6 +1995,18 @@ static long cached_triangle_search(long from, long to, int32_t *route, int32_t *
             break;
         }
     }
+    struct WorkerNegativeRoute *negative = NULL;
+    if (physical_route_creature != NULL && thing_is_creature_digger(physical_route_creature))
+    {
+        negative = &worker_negative_cache[bucket % WORKER_NEGATIVE_CACHE_SIZE];
+        GameTurn now = get_gameturn();
+        if (negative->valid && route_search_key_equal(&negative->key, &key) &&
+            now >= negative->turn && now - negative->turn < WORKER_NEGATIVE_CACHE_TURNS)
+        {
+            route_cache_stats.worker_negative_hits++;
+            return -1;
+        }
+    }
     route_cache_stats.misses++;
     TbBool timed = (route_cache_stats.misses % ROUTE_CACHE_TIMING_SAMPLE == 0);
     uint64_t started = timed ? SDL_GetPerformanceCounter() : 0;
@@ -1997,10 +2016,15 @@ static long cached_triangle_search(long from, long to, int32_t *route, int32_t *
         route_cache_stats.search_counter_ticks += SDL_GetPerformanceCounter() - started;
         route_cache_stats.timed_searches++;
     }
-    if (length < 0) route_cache_stats.failures++;
-    else if (length >= ROUTE_CACHE_TRIANGLES) route_cache_stats.long_routes++;
-    // Do not cache failures or truncate long paths. Preserve existing fallback
-    // and diagnostics even if the bounded cache cannot hold a route.
+    if (length < 0)
+    {
+        route_cache_stats.failures++;
+        if (negative != NULL) *negative = (struct WorkerNegativeRoute){key, get_gameturn(), true};
+    }
+    else if (negative != NULL && negative->valid && route_search_key_equal(&negative->key, &key))
+        negative->valid = false;
+    if (length >= ROUTE_CACHE_TRIANGLES) route_cache_stats.long_routes++;
+    // Do not store failures or truncate long paths in the positive cache.
     if (length >= 0 && length < ROUTE_CACHE_TRIANGLES)
     {
         if (replace == NULL)
@@ -2817,8 +2841,10 @@ AriadneReturn ariadne_prepare_creature_route_to_target_f(const struct Thing *thi
         (int)srcpos->x.stl.num, (int)srcpos->y.stl.num, (int)dstpos->x.stl.num, (int)dstpos->y.stl.num);
     memset(&path, 0, sizeof(struct Path));
     // Set the required parameters
+    const struct Thing *previous_physical = physical_route_creature;
+    physical_route_creature = (flags & AridRtF_Physical) ? thing : NULL;
     nav_thing_can_travel_over_lava = creature_can_travel_over_lava(thing);
-    if ((flags & AridRtF_NoOwner) != 0)
+    if ((flags & AridRtF_NoOwner) != 0 && physical_route_creature == NULL)
         owner_player_navigating = -1;
     else
         owner_player_navigating = thing->owner;
@@ -2827,6 +2853,7 @@ AriadneReturn ariadne_prepare_creature_route_to_target_f(const struct Thing *thi
     // Find the path
     path_init8_wide_f(&path, srcpos->x.val, srcpos->y.val,
         dstpos->x.val, dstpos->y.val, -2, nav_sizexy, func_name);
+    physical_route_creature = previous_physical;
     // Reset globals
     nav_thing_can_travel_over_lava = 0;
     owner_player_navigating = -1;
@@ -2893,8 +2920,10 @@ long ariadne_count_waypoints_on_creature_route_to_target_f(const struct Thing *t
         (int)srcpos->x.stl.num, (int)srcpos->y.stl.num, (int)dstpos->x.stl.num, (int)dstpos->y.stl.num);
     memset(&path, 0, sizeof(struct Path));
     // Set the required parameters
+    const struct Thing *previous_physical = physical_route_creature;
+    physical_route_creature = (flags & AridRtF_Physical) ? thing : NULL;
     nav_thing_can_travel_over_lava = creature_can_travel_over_lava(thing);
-    if ((flags & AridRtF_NoOwner) != 0)
+    if ((flags & AridRtF_NoOwner) != 0 && physical_route_creature == NULL)
         owner_player_navigating = -1;
     else
         owner_player_navigating = thing->owner;
@@ -2903,6 +2932,7 @@ long ariadne_count_waypoints_on_creature_route_to_target_f(const struct Thing *t
     // Find the path
     path_init8_wide_f(&path, srcpos->x.val, srcpos->y.val,
         dstpos->x.val, dstpos->y.val, -2, nav_sizexy, func_name);
+    physical_route_creature = previous_physical;
     // Reset globals
     nav_thing_can_travel_over_lava = 0;
     owner_player_navigating = -1;

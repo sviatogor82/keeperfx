@@ -173,6 +173,14 @@ TbBool find_random_valid_position_for_thing_in_room(struct Thing *thing, struct 
 // Reachable representative work point, length in map coordinates; -1 on failure or if above limit.
 long find_reachable_room_position(const struct Thing *thing, const struct Room *room,
     unsigned char nav_flags, unsigned char room_area, long max_distance, struct Coord3d *pos);
+enum WorkerRoomPointKind {
+    WorkerRoomPoint_Any = 0,
+    WorkerRoomPoint_Storage,
+    WorkerRoomPoint_Lair,
+    WorkerRoomPoint_Gold,
+};
+long find_worker_delivery_position(const struct Thing *thing, const struct Room *room,
+    const struct Coord3d *src, unsigned char point_kind, long max_distance, struct Coord3d *pos);
 struct Room *find_nearest_room_for_creature_job_area(struct Thing *thing, PlayerNumber owner,
     RoomRole rrole, long spare, unsigned char room_area);
 TbBool find_first_valid_position_for_thing_anywhere_in_room(const struct Thing *thing, struct Room *room, struct Coord3d *pos);

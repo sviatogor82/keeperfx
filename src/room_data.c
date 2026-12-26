@@ -1979,7 +1979,7 @@ static TbBool room_route_slab_matches_area(MapSlabCoord sx, MapSlabCoord sy, uns
              (room_area == RoArC_CENTER && !slab_is_area_inner_fill(sx, sy)));
 }
 
-static TbBool room_route_point_valid(const struct Thing *thing, struct Coord3d *p, long radius)
+static TbBool room_route_point_valid(const struct Thing *thing, struct Coord3d *p, long radius, const struct Room *room, unsigned char point_kind)
 {
     MapSubtlCoord x = p->x.stl.num, y = p->y.stl.num;
     struct Map *mapblk = get_map_block_at(x, y);
@@ -1987,6 +1987,24 @@ static TbBool room_route_point_valid(const struct Thing *thing, struct Coord3d *
         get_navigation_map_floor_height(x, y) >= 4 ||
         terrain_toxic_for_creature_at_position(thing, x, y) ||
         subtile_has_sacrificial_on_top(x, y))
+        return false;
+    if (point_kind == WorkerRoomPoint_Gold)
+    {
+        if (x != slab_subtile_center(subtile_slab(x)) || y != slab_subtile_center(subtile_slab(y))) return false;
+        long wealth = game.conf.rules[room->owner].game.gold_per_hoard / get_wealth_size_types_count();
+        long capacity = wealth * room->total_capacity / room->slabs_count;
+        const struct Thing *hoard = find_gold_hoarde_at(x, y);
+        if (capacity <= 0 || (!thing_is_invalid(hoard) && hoard->valuable.gold_stored >= capacity)) return false;
+    }
+    else if (point_kind == WorkerRoomPoint_Storage)
+    {
+        const struct RoomConfigStats *roomst = get_room_kind_stats(room->kind);
+        if ((roomst->storage_height >= 0 && get_floor_filled_subtiles_at(x, y) != roomst->storage_height) ||
+            !thing_is_invalid(find_base_thing_on_mapwho(TCls_Object, 0, x, y)))
+            return false;
+    }
+    else if (point_kind == WorkerRoomPoint_Lair &&
+        !thing_is_invalid(find_creature_lair_totem_at_subtile(x, y, 0)))
         return false;
     p->z.val = thing->mappos.z.val;
     p->z.val = get_thing_height_at_with_radius(thing, p, radius);
@@ -2006,9 +2024,8 @@ static long room_route_axis_bound(long coordinate, long first, long last)
 // find the geometrically nearest valid representative using cheap bounds;
 // geometry is used only to select a point, never to score a room's route.
 static TbBool room_route_find_representative(const struct Thing *thing, const struct Room *room,
-    unsigned char room_area, long max_distance, long radius, TbBool first_valid, struct Coord3d *out)
+    const struct Coord3d *src, unsigned char room_area, long max_distance, long radius, TbBool first_valid, unsigned char point_kind, struct Coord3d *out)
 {
-    const struct Coord3d *src = &thing->mappos;
     long best_direct = LONG_MAX;
     TbBool found = false;
     unsigned long slab = room->slabs_list, visited = 0;
@@ -2032,7 +2049,7 @@ static TbBool room_route_find_representative(const struct Thing *thing, const st
             long bound = max(ax, ay);
             if (bound >= max_distance || bound >= best_direct) continue;
             long direct = max(bound, LbDiagonalLength(ax, ay));
-            if (direct >= best_direct || !room_route_point_valid(thing, &p, radius)) continue;
+            if (direct >= best_direct || !room_route_point_valid(thing, &p, radius, room, point_kind)) continue;
             *out = p;
             found = true;
             if (first_valid || direct == 0) return true;
@@ -2048,10 +2065,9 @@ static TbBool room_route_find_representative(const struct Thing *thing, const st
 // stop as soon as a reachable alternative is found. Do not retry the same
 // point that already failed. No arbitrary cap that would hide a reachable room.
 static long room_route_find_alternative(const struct Thing *thing, const struct Room *room,
-    unsigned char nav_flags, unsigned char room_area, long max_distance, long radius,
-    const struct Coord3d *failed, struct Coord3d *pos)
+    const struct Coord3d *src, unsigned char nav_flags, unsigned char room_area, long max_distance, long radius,
+    const struct Coord3d *failed, unsigned char point_kind, struct Coord3d *pos)
 {
-    const struct Coord3d *src = &thing->mappos;
     long count = 0;
     unsigned long slab = room->slabs_list, visited = 0;
     while (slab != 0 && visited++ < room->slabs_count)
@@ -2068,7 +2084,7 @@ static long room_route_find_alternative(const struct Thing *thing, const struct 
             if (p.x.val == failed->x.val && p.y.val == failed->y.val) continue;
             long ax = labs((long)p.x.val - src->x.val), ay = labs((long)p.y.val - src->y.val);
             long bound = max(ax, ay);
-            if (bound >= max_distance || !room_route_point_valid(thing, &p, radius)) continue;
+            if (bound >= max_distance || !room_route_point_valid(thing, &p, radius, room, point_kind)) continue;
             long tri = ariadne_position_triangle(&p);
             if (tri < 0 || tri >= TRIANLGLES_COUNT) continue;
             long direct = max(bound, LbDiagonalLength(ax, ay));
@@ -2101,7 +2117,7 @@ static long room_route_find_alternative(const struct Thing *thing, const struct 
 }
 
 static long room_route_query(const struct Thing *thing, const struct Room *room,
-    unsigned char nav_flags, unsigned char room_area, long max_distance, struct Coord3d *pos, TbBool first_valid)
+    const struct Coord3d *src, unsigned char nav_flags, unsigned char room_area, long max_distance, struct Coord3d *pos, TbBool first_valid, unsigned char point_kind)
 {
     if (room_is_invalid(room) || !thing_is_creature(thing) || max_distance <= 0) return -1;
     if (room->slabs_count == 0)
@@ -2112,28 +2128,36 @@ static long room_route_query(const struct Thing *thing, const struct Room *room,
     if (nav_flags == NavRtF_Default && room->owner == thing->owner) nav_flags = NavRtF_Physical;
     long radius = subtile_coord(thing_nav_block_sizexy(thing), 0) / 2;
     struct Coord3d candidate;
-    if (!room_route_find_representative(thing, room, room_area, max_distance, radius, first_valid, &candidate))
+    if (!room_route_find_representative(thing, room, src, room_area, max_distance, radius, first_valid, point_kind, &candidate))
         return -1;
-    long length = creature_route_length(thing, &thing->mappos, &candidate, nav_flags);
+    long length = creature_route_length(thing, src, &candidate, nav_flags);
     if (length >= 0)
     {
         if (length >= max_distance) return -1;
         if (pos != NULL) *pos = candidate;
         return length;
     }
-    return room_route_find_alternative(thing, room, nav_flags, room_area, max_distance, radius, &candidate, pos);
+    return room_route_find_alternative(thing, room, src, nav_flags, room_area, max_distance, radius, &candidate, point_kind, pos);
 }
 
 long find_reachable_room_position(const struct Thing *thing, const struct Room *room,
     unsigned char nav_flags, unsigned char room_area, long max_distance, struct Coord3d *pos)
 {
-    return room_route_query(thing, room, nav_flags, room_area, max_distance, pos, false);
+    return room_route_query(thing, room, &thing->mappos, nav_flags, room_area, max_distance, pos, false, WorkerRoomPoint_Any);
+}
+
+// Worker delivery planning starts at the pickup point, not at the worker's current position.
+long find_worker_delivery_position(const struct Thing *thing, const struct Room *room,
+    const struct Coord3d *src, unsigned char point_kind, long max_distance, struct Coord3d *pos)
+{
+    return room_route_query(thing, room, src, NavRtF_Physical, RoArC_ANY,
+        max_distance, pos, false, point_kind);
 }
 
 static TbBool room_has_reachable_position(const struct Thing *thing, struct Room *room, unsigned char nav_flags)
 {
     if (thing_is_creature(thing))
-        return room_route_query(thing, room, nav_flags, RoArC_ANY, INT32_MAX, NULL, true) >= 0;
+        return room_route_query(thing, room, &thing->mappos, nav_flags, RoArC_ANY, INT32_MAX, NULL, true, WorkerRoomPoint_Any) >= 0;
     struct Coord3d pos;
     return find_first_valid_position_for_thing_anywhere_in_room(thing, room, &pos);
 }

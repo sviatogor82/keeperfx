@@ -102,49 +102,19 @@ struct Thing *check_for_empty_trap_for_imp(struct Thing *spdigtng, long tngmodel
 
 long check_out_unclaimed_unconscious_bodies(struct Thing *spdigtng, long range)
 {
-    if (!player_has_room_of_role(spdigtng->owner, RoRoF_Prison)) {
-        return 0;
-    }
-    struct CreatureControl* cctrl = creature_control_get_from_thing(spdigtng);
-    struct Room* room = find_nearest_room_of_role_for_thing_with_spare_capacity(spdigtng, spdigtng->owner, RoRoF_Prison, NavRtF_Default, 1);
-    // We either found a room or not - but we can't generate event based on it yet, because we don't even know if there's any thing to pick
-    const struct StructureList* slist = get_list_for_thing_class(TCls_Creature);
+    if (!player_has_room_of_role(spdigtng->owner, RoRoF_Prison) || !player_creature_tends_to(spdigtng->owner, CrTend_Imprison)) return 0;
+    const struct StructureList *slist = get_list_for_thing_class(TCls_Creature);
     unsigned long k = 0;
-    long i = slist->index;
-    while (i > 0)
+    for (long i = slist->index; i > 0; )
     {
-        struct Thing* thing = thing_get(i);
-        if (thing_is_invalid(thing))
-          break;
+        struct Thing *thing = thing_get(i);
+        if (thing_is_invalid(thing)) break;
         i = thing->next_of_class;
-        // Per-thing code
-        if (!thing_is_dragged_or_pulled(thing) && (thing->owner != spdigtng->owner)
-          && thing_revealed(thing, spdigtng->owner) && creature_is_being_unconscious(thing))
+        if (!thing_is_dragged_or_pulled(thing) && thing_revealed(thing, spdigtng->owner) && creature_is_being_unconscious(thing) && thing->owner != spdigtng->owner && (range < 0 || get_chessboard_distance(&thing->mappos, &spdigtng->mappos) < range))
         {
-            if ((range < 0) || get_chessboard_distance(&thing->mappos, &spdigtng->mappos) < range)
-            {
-                if (!imp_will_soon_be_working_at_excluding(spdigtng, thing->mappos.x.stl.num, thing->mappos.y.stl.num))
-                {
-                    // We have a thing which we should pick - now check if the room we found is correct
-                    if (room_is_invalid(room)) {
-                        update_cannot_find_room_of_role_wth_spare_capacity_event(spdigtng->owner, spdigtng, RoRoF_Prison);
-                        return 0;
-                    }
-                    if (setup_person_move_to_coord(spdigtng, &thing->mappos, NavRtF_Default)) {
-                        spdigtng->continue_state = CrSt_CreaturePickUpUnconsciousBody;
-                        cctrl->pickup_creature_id = thing->index;
-                        return 1;
-                    }
-                }
-            }
+            if (worker_assign_transport(spdigtng, thing, INVALID_THING, DigTsk_PickUpUnconscious, false)) return 1;
         }
-        // Per-thing code ends
-        k++;
-        if (k > slist->count)
-        {
-          ERRORLOG("Infinite loop detected when sweeping things list");
-          break;
-        }
+        if (++k > slist->count) { ERRORLOG("Infinite loop detected when sweeping things list"); break; }
     }
     return 0;
 }
@@ -160,258 +130,88 @@ long check_out_unclaimed_unconscious_bodies(struct Thing *spdigtng, long range)
  */
 long check_out_unsaved_unconscious_creature(struct Thing *spdigtng, long range)
 {
-    if (!player_has_room_of_role(spdigtng->owner, RoRoF_LairStorage) || !game.conf.rules[spdigtng->owner].workers.drag_to_lair)
-    {
-        return 0;
-    }
-    struct CreatureControl* cctrl = creature_control_get_from_thing(spdigtng);
-    // We either found a room or not - but we can't generate event based on it yet, because we don't even know if there's any thing to pick
-    const struct StructureList* slist = get_list_for_thing_class(TCls_Creature);
+    if (!player_has_room_of_role(spdigtng->owner, RoRoF_LairStorage) || !game.conf.rules[spdigtng->owner].workers.drag_to_lair) return 0;
+    const struct StructureList *slist = get_list_for_thing_class(TCls_Creature);
     unsigned long k = 0;
-    long i = slist->index;
-    while (i > 0)
+    for (long i = slist->index; i > 0; )
     {
-        struct Thing* thing = thing_get(i);
-        if (thing_is_invalid(thing))
-          break;
+        struct Thing *thing = thing_get(i);
+        if (thing_is_invalid(thing)) break;
         i = thing->next_of_class;
-        // Per-thing code
-
-        if (!thing_is_dragged_or_pulled(thing) && (thing->owner == spdigtng->owner)
-          && thing_revealed(thing, spdigtng->owner) && creature_is_being_unconscious(thing))
+        if (!thing_is_dragged_or_pulled(thing) && thing_revealed(thing, spdigtng->owner) && creature_is_being_unconscious(thing) && thing->owner == spdigtng->owner && (range < 0 || get_chessboard_distance(&thing->mappos, &spdigtng->mappos) < range))
         {
-            if ((range < 0) || get_chessboard_distance(&thing->mappos, &spdigtng->mappos) < range)
-            {
-                if (!imp_will_soon_be_working_at_excluding(spdigtng, thing->mappos.x.stl.num, thing->mappos.y.stl.num))
-                {
-                    // only save creatures with lair
-                    if (game.conf.rules[spdigtng->owner].workers.drag_to_lair == 1) {
-                        struct Room * room = get_creature_lair_room(thing);
-                        if (room_is_invalid(room))
-                        {
-                            return 0;
-                        }
-                    }
-                    //or creature who can have have and use a lair
-                    else if (game.conf.rules[spdigtng->owner].workers.drag_to_lair == 2 && !creature_can_do_healing_sleep(thing))
-                    {
-                        return 0;
-                    }
-
-                    if (setup_person_move_to_coord(spdigtng, &thing->mappos, NavRtF_Default))
-                    {
-                        spdigtng->continue_state = CrSt_CreatureSaveUnconsciousCreature;
-                        cctrl->pickup_creature_id = thing->index;
-                        return 1;
-                    }
-                }
-            }
+            if (worker_assign_transport(spdigtng, thing, INVALID_THING, DigTsk_SaveUnconscious, false)) return 1;
         }
-        // Per-thing code ends
-        k++;
-        if (k > slist->count)
-        {
-          ERRORLOG("Infinite loop detected when sweeping things list");
-          break;
-        }
+        if (++k > slist->count) { ERRORLOG("Infinite loop detected when sweeping things list"); break; }
     }
     return 0;
 }
 
 long check_out_unclaimed_dead_bodies(struct Thing *spdigtng, long range)
 {
-    if (!player_has_room_of_role(spdigtng->owner, RoRoF_DeadStorage)) {
-        return 0;
-    }
-    struct CreatureControl* cctrl = creature_control_get_from_thing(spdigtng);
-    struct Room* room = find_nearest_room_of_role_for_thing_with_spare_capacity(spdigtng, spdigtng->owner, RoRoF_DeadStorage, NavRtF_Default, 1);
-    // We either found a room or not - but we can't generate event based on it yet, because we don't even know if there's any thing to pick
-    const struct StructureList* slist = get_list_for_thing_class(TCls_DeadCreature);
+    if (!player_has_room_of_role(spdigtng->owner, RoRoF_DeadStorage)) return 0;
+    const struct StructureList *slist = get_list_for_thing_class(TCls_DeadCreature);
     unsigned long k = 0;
-    long i = slist->index;
-    while (i > 0)
+    for (long i = slist->index; i > 0; )
     {
-        struct Thing* thing = thing_get(i);
-        if (thing_is_invalid(thing))
-          break;
+        struct Thing *thing = thing_get(i);
+        if (thing_is_invalid(thing)) break;
         i = thing->next_of_class;
-        // Per-thing code
-        if (corpse_ready_for_collection(thing) && thing_revealed(thing, spdigtng->owner)
-         && players_creatures_tolerate_each_other(spdigtng->owner,get_slab_owner_thing_is_on(thing)))
+        if (corpse_ready_for_collection(thing) && thing_revealed(thing, spdigtng->owner) && players_creatures_tolerate_each_other(spdigtng->owner,get_slab_owner_thing_is_on(thing)) && (range < 0 || get_chessboard_distance(&thing->mappos, &spdigtng->mappos) < range))
         {
-            if ((range < 0) || get_chessboard_distance(&thing->mappos, &spdigtng->mappos) < range)
-            {
-                if (!imp_will_soon_be_working_at_excluding(spdigtng, thing->mappos.x.stl.num, thing->mappos.y.stl.num))
-                {
-                    // We have a thing which we should pick - now check if the room we found is correct
-                    if (room_is_invalid(room)) {
-                        update_cannot_find_room_of_role_wth_spare_capacity_event(spdigtng->owner, spdigtng, RoRoF_DeadStorage);
-                        return 0;
-                    }
-                    if (setup_person_move_to_coord(spdigtng, &thing->mappos, NavRtF_Default)) {
-                        SYNCDBG(8,"Assigned %s with %s pickup at subtile (%d,%d)",thing_model_name(spdigtng),
-                            thing_model_name(thing),(int)thing->mappos.x.stl.num,(int)thing->mappos.y.stl.num);
-                        spdigtng->continue_state = CrSt_CreaturePicksUpCorpse;
-                        cctrl->pickup_object_id = thing->index;
-                        return 1;
-                    }
-                }
-            }
+            if (worker_assign_transport(spdigtng, thing, INVALID_THING, DigTsk_PickUpCorpse, false)) return 1;
         }
-        // Per-thing code ends
-        k++;
-        if (k > slist->count)
-        {
-          ERRORLOG("Infinite loop detected when sweeping things list");
-          break;
-        }
+        if (++k > slist->count) { ERRORLOG("Infinite loop detected when sweeping things list"); break; }
     }
     return 0;
 }
 
 long check_out_unclaimed_spells(struct Thing *spdigtng, long range)
 {
-    if (!player_has_room_of_role(spdigtng->owner, RoRoF_PowersStorage)) {
-        return 0;
-    }
-    struct CreatureControl* cctrl = creature_control_get_from_thing(spdigtng);
-    struct Room* room = find_nearest_room_of_role_for_thing_with_spare_item_capacity(spdigtng, spdigtng->owner, RoRoF_PowersStorage, NavRtF_Default);
-    // We either found a room or not - but we can't generate event based on it yet, because we don't even know if there's any thing to pick
-    const struct StructureList* slist = get_list_for_thing_class(TCls_Object);
+    if (!player_has_room_of_role(spdigtng->owner, RoRoF_PowersStorage)) return 0;
+    const struct StructureList *slist = get_list_for_thing_class(TCls_Object);
     unsigned long k = 0;
-    long i = slist->index;
-    while (i > 0)
+    for (long i = slist->index; i > 0; )
     {
-        struct Thing* thing = thing_get(i);
-        if (thing_is_invalid(thing))
-          break;
+        struct Thing *thing = thing_get(i);
+        if (thing_is_invalid(thing)) break;
         i = thing->next_of_class;
-        // Per-thing code
-        if (thing_is_spellbook(thing) || thing_is_special_box(thing))
+        if ((thing_is_spellbook(thing) || thing_is_special_box(thing)) && thing->owner != spdigtng->owner && !thing_is_dragged_or_pulled(thing) && get_slab_owner_thing_is_on(thing) == spdigtng->owner && thing_revealed(thing, spdigtng->owner) && !object_is_ignored_by_imps(thing) && (range < 0 || get_chessboard_distance(&thing->mappos, &spdigtng->mappos) < range))
         {
-            if ((thing->owner != spdigtng->owner) && !thing_is_dragged_or_pulled(thing)
-              && (get_slab_owner_thing_is_on(thing) == spdigtng->owner) && thing_revealed(thing, spdigtng->owner)
-                &! object_is_ignored_by_imps(thing))
+            if (worker_assign_transport(spdigtng, thing, INVALID_THING, DigTsk_PicksUpSpellBook, false))
             {
-                if ((range < 0) || get_chessboard_distance(&thing->mappos, &spdigtng->mappos) < range)
-                {
-                    if (!imp_will_soon_be_working_at_excluding(spdigtng, thing->mappos.x.stl.num, thing->mappos.y.stl.num))
-                    {
-                        // We have a thing which we should pick - now check if the room we found is correct
-                        if (room_is_invalid(room)) {
-                            update_cannot_find_room_of_role_wth_spare_capacity_event(spdigtng->owner, spdigtng, RoRoF_PowersStorage);
-                            return 0;
-                        }
-                        if (setup_person_move_to_coord(spdigtng, &thing->mappos, NavRtF_Default)) {
-                            SYNCDBG(8,"Assigned %s with %s pickup at subtile (%d,%d)",thing_model_name(spdigtng),
-                                thing_model_name(thing),(int)thing->mappos.x.stl.num,(int)thing->mappos.y.stl.num);
-                            if (thing_is_spellbook(thing))
-                            {
-                                event_create_event_or_update_nearby_existing_event(thing->mappos.x.val, thing->mappos.y.val,
-                                    EvKind_SpellPickedUp, spdigtng->owner, thing->index);
-                            } else
-                            if (thing_is_special_box(thing))
-                            {
-                                event_create_event_or_update_nearby_existing_event(thing->mappos.x.val, thing->mappos.y.val,
-                                    EvKind_DnSpecialFound, spdigtng->owner, thing->index);
-                            }
-                            spdigtng->continue_state = CrSt_CreaturePicksUpSpellObject;
-                            cctrl->pickup_object_id = thing->index;
-                            return 1;
-                        }
-                    }
-                }
+                event_create_event_or_update_nearby_existing_event(thing->mappos.x.val, thing->mappos.y.val,
+                    thing_is_spellbook(thing) ? EvKind_SpellPickedUp : EvKind_DnSpecialFound, spdigtng->owner, thing->index);
+                return 1;
             }
         }
-        // Per-thing code ends
-        k++;
-        if (k > slist->count)
-        {
-          ERRORLOG("Infinite loop detected when sweeping things list");
-          break;
-        }
+        if (++k > slist->count) { ERRORLOG("Infinite loop detected when sweeping things list"); break; }
     }
     return 0;
 }
 
 long check_out_unclaimed_traps(struct Thing *spdigtng, long range)
 {
-    if (!player_has_room_of_role(spdigtng->owner, RoRoF_CratesStorage)) {
-        return 0;
-    }
-    struct CreatureControl* cctrl = creature_control_get_from_thing(spdigtng);
-    struct Room* room = find_nearest_room_of_role_for_thing_with_spare_item_capacity(spdigtng, spdigtng->owner, RoRoF_CratesStorage, NavRtF_Default);
-    // We either found a room or not - but we can't generate event based on it yet, because we don't even know if there's any thing to pick
-    const struct StructureList* slist = get_list_for_thing_class(TCls_Object);
+    if (!player_has_room_of_role(spdigtng->owner, RoRoF_CratesStorage)) return 0;
+    const struct StructureList *slist = get_list_for_thing_class(TCls_Object);
     unsigned long k = 0;
-    long i = slist->index;
-    while (i > 0)
+    for (long i = slist->index; i > 0; )
     {
-        struct Thing* thing = thing_get(i);
-        if (thing_is_invalid(thing))
-          break;
+        struct Thing *thing = thing_get(i);
+        if (thing_is_invalid(thing)) break;
         i = thing->next_of_class;
-        // Per-thing code
-        if (thing_can_be_picked_to_place_in_player_room_of_role(thing, spdigtng->owner, RoRoF_CratesStorage, TngFRPickF_AllowStoredInOwnedRoom))
+        if (thing_can_be_picked_to_place_in_player_room_of_role(thing, spdigtng->owner, RoRoF_CratesStorage, TngFRPickF_AllowStoredInOwnedRoom) && (range < 0 || get_chessboard_distance(&thing->mappos, &spdigtng->mappos) < range))
         {
-            if ((range < 0) || get_chessboard_distance(&thing->mappos, &spdigtng->mappos) < range)
+            if (thing_is_trap_crate(thing) && worker_assign_crate_to_trap(spdigtng, thing, false)) return 1;
+            if (thing_can_be_picked_to_place_in_player_room_of_role(thing, spdigtng->owner, RoRoF_CratesStorage, TngFRPickF_Default) &&
+                worker_assign_transport(spdigtng, thing, INVALID_THING, DigTsk_PicksUpCrateForWorkshop, false))
             {
-                if (!imp_will_soon_be_getting_object(spdigtng->owner, thing))
-                {
-                    // If there is a trap to arm, go arming
-                    struct Thing *traptng;
-                    if (thing_is_trap_crate(thing)) {
-                        traptng = check_for_empty_trap_for_imp(spdigtng, crate_to_workshop_item_model(thing->model));
-                    } else {
-                        traptng = INVALID_THING;
-                    }
-                    if (!thing_is_invalid(traptng))
-                    {
-                        if (setup_person_move_to_coord(spdigtng, &thing->mappos, NavRtF_Default))
-                        {
-                            spdigtng->continue_state = CrSt_CreaturePicksUpTrapObject;
-                            cctrl->pickup_object_id = thing->index;
-                            cctrl->arming_thing_id = traptng->index;
-                            return 1;
-                        }
-                    }
-                    // No trap to arm - get the crate into workshop, if it's not already on it
-                    if (thing_can_be_picked_to_place_in_player_room_of_role(thing, spdigtng->owner, RoRoF_CratesStorage, TngFRPickF_Default))
-                    {
-                        // We have a thing which we should pick - now check if the room we found is correct
-                        if (room_is_invalid(room)) {
-                            update_cannot_find_room_of_role_wth_spare_capacity_event(spdigtng->owner, spdigtng, RoRoF_CratesStorage);
-                            return 0;
-                        }
-                        if (setup_person_move_to_coord(spdigtng, &thing->mappos, NavRtF_Default))
-                        {
-                            SYNCDBG(8,"Assigned %s with %s pickup at subtile (%d,%d)",thing_model_name(spdigtng),
-                                thing_model_name(thing),(int)thing->mappos.x.stl.num,(int)thing->mappos.y.stl.num);
-                            if (thing_is_trap_crate(thing))
-                            {
-                                event_create_event_or_update_nearby_existing_event(thing->mappos.x.val, thing->mappos.y.val,
-                                    EvKind_TrapCrateFound, spdigtng->owner, thing->index);
-                            } else
-                            if (thing_is_door_crate(thing))
-                            {
-                                event_create_event_or_update_nearby_existing_event(thing->mappos.x.val, thing->mappos.y.val,
-                                    EvKind_DoorCrateFound, spdigtng->owner, thing->index);
-                            }
-                            spdigtng->continue_state = CrSt_CreaturePicksUpCrateForWorkshop;
-                            cctrl->pickup_object_id = thing->index;
-                            return 1;
-                        }
-                    }
-                }
+                event_create_event_or_update_nearby_existing_event(thing->mappos.x.val, thing->mappos.y.val,
+                    thing_is_trap_crate(thing) ? EvKind_TrapCrateFound : EvKind_DoorCrateFound, spdigtng->owner, thing->index);
+                return 1;
             }
         }
-        // Per-thing code ends
-        k++;
-        if (k > slist->count)
-        {
-          ERRORLOG("Infinite loop detected when sweeping things list");
-          break;
-        }
+        if (++k > slist->count) { ERRORLOG("Infinite loop detected when sweeping things list"); break; }
     }
     return 0;
 }
@@ -519,49 +319,19 @@ static TbBool check_out_undug_drop_place(struct Thing *spdigtng)
 
 long check_out_unclaimed_gold(struct Thing *spdigtng, long range)
 {
-    struct CreatureModelConfig* crconf = creature_stats_get_from_thing(spdigtng);
-    // If the creature holds more gold than its able
-    if (spdigtng->creature.gold_carried >= crconf->gold_hold) {
-        return 0;
-    }
-    const struct StructureList* slist = get_list_for_thing_class(TCls_Object);
+    if (spdigtng->creature.gold_carried >= creature_stats_get_from_thing(spdigtng)->gold_hold) return 0;
+    const struct StructureList *slist = get_list_for_thing_class(TCls_Object);
     unsigned long k = 0;
-    long i = slist->index;
-    while (i > 0)
+    for (long i = slist->index; i > 0; )
     {
-        struct Thing* thing = thing_get(i);
-        if (thing_is_invalid(thing))
-          break;
+        struct Thing *thing = thing_get(i);
+        if (thing_is_invalid(thing)) break;
         i = thing->next_of_class;
-        // Per-thing code
-        if (thing_is_object(thing) && !thing_is_picked_up(thing) && thing_revealed(thing, spdigtng->owner))
+        if (thing_is_object(thing) && !thing_is_picked_up(thing) && thing_revealed(thing, spdigtng->owner) && object_is_gold_pile(thing) && (get_slab_owner_thing_is_on(thing) == spdigtng->owner || get_slab_owner_thing_is_on(thing) == game.neutral_player_num) && (range < 0 || get_chessboard_distance(&thing->mappos, &spdigtng->mappos) < range))
         {
-            if (object_is_gold_pile(thing))
-            {
-                struct SlabMap* slb = get_slabmap_thing_is_on(thing);
-                if ((slabmap_owner(slb) == spdigtng->owner) || (slabmap_owner(slb) == game.neutral_player_num))
-                {
-                    if ((range < 0) || get_chessboard_distance(&thing->mappos, &spdigtng->mappos) < range)
-                    {
-                        if (!imp_will_soon_be_working_at_excluding(spdigtng, thing->mappos.x.stl.num, thing->mappos.y.stl.num))
-                        {
-                            if (setup_person_move_to_coord(spdigtng, &thing->mappos, NavRtF_Default)) {
-                                spdigtng->continue_state = CrSt_ImpPicksUpGoldPile;
-                                //cctrl->pickup_object_id = thing->index; -- don't do that; picking up gold destroys the object
-                                return 1;
-                            }
-                        }
-                    }
-                }
-            }
+            if (worker_assign_transport(spdigtng, thing, INVALID_THING, DigTsk_PicksUpGoldPile, false)) return 1;
         }
-        // Per-thing code ends
-        k++;
-        if (k > slist->count)
-        {
-          ERRORLOG("Infinite loop detected when sweeping things list");
-          break;
-        }
+        if (++k > slist->count) { ERRORLOG("Infinite loop detected when sweeping things list"); break; }
     }
     return 0;
 }
@@ -611,52 +381,20 @@ TbBool check_out_unprettied_drop_place(struct Thing *thing)
 
 long check_out_object_for_trap(struct Thing *spdigtng, struct Thing *traptng)
 {
-    struct CreatureControl* cctrl = creature_control_get_from_thing(spdigtng);
-    // We're supposed to be in our own workshop; fail if we're not
-    struct Room* room = get_room_thing_is_on(spdigtng);
-    if (room_is_invalid(room)) {
-        return 0;
-    }
-    if (!room_role_matches(room->kind, RoRoF_CratesStorage) || (room->owner != spdigtng->owner)) {
-        return 0;
-    }
-    long find_model = trap_crate_object_model(traptng->model);
-    long find_owner = spdigtng->owner;
-    const struct StructureList* slist = get_list_for_thing_class(TCls_Object);
+    struct Room *room = get_room_thing_is_on(spdigtng);
+    if (room_is_invalid(room) || !room_role_matches(room->kind, RoRoF_CratesStorage) || room->owner != spdigtng->owner) return 0;
+    const struct StructureList *slist = get_list_for_thing_class(TCls_Object);
     unsigned long k = 0;
-    long i = slist->index;
-    while (i > 0)
+    for (long i = slist->index; i > 0; )
     {
-        struct Thing* thing = thing_get(i);
-        TRACE_THING(thing);
-        if (thing_is_invalid(thing))
-            break;
+        struct Thing *thing = thing_get(i);
+        if (thing_is_invalid(thing)) break;
         i = thing->next_of_class;
-        // Per-thing code
-        if (thing->model == find_model)
+        if (thing->model == trap_crate_object_model(traptng->model) && get_slab_owner_thing_is_on(thing) == spdigtng->owner && !thing_is_dragged_or_pulled(thing))
         {
-            struct SlabMap* slb = get_slabmap_for_subtile(thing->mappos.x.stl.num, thing->mappos.y.stl.num);
-            if ( (slabmap_owner(slb) == find_owner) && ((thing->state_flags & TF1_IsDragged1) == 0) )
-            {
-                if (!imp_will_soon_be_getting_object(find_owner, thing))
-                {
-                    if (setup_person_move_to_coord(spdigtng, &thing->mappos, NavRtF_Default))
-                    {
-                        spdigtng->continue_state = CrSt_CreaturePicksUpTrapObject;
-                        cctrl->pickup_object_id = thing->index;
-                        cctrl->arming_thing_id = traptng->index;
-                        return 1;
-                    }
-                }
-            }
+            if (worker_assign_transport(spdigtng, thing, traptng, DigTsk_PicksUpCrateToArm, false)) return 1;
         }
-        // Per-thing code ends
-        k++;
-        if (k > slist->count)
-        {
-            ERRORLOG("Infinite loop detected when sweeping things list");
-            break;
-        }
+        if (++k > slist->count) { ERRORLOG("Infinite loop detected when sweeping things list"); break; }
     }
     return 0;
 }
@@ -744,52 +482,22 @@ long check_out_unreinforced_drop_place(struct Thing *thing)
  */
 TbBool check_out_crates_to_arm_trap_in_room(struct Thing *spdigtng)
 {
-    struct Room* room = get_room_thing_is_on(spdigtng);
-    if (room_is_invalid(room)) {
-        return false;
-    }
-    if (!room_role_matches(room->kind, RoRoF_CratesStorage) || (room->owner != spdigtng->owner)) {
-        return false;
-    }
-
-    const struct StructureList* slist = get_list_for_thing_class(TCls_Object);
+    struct Room *room = get_room_thing_is_on(spdigtng);
+    if (room_is_invalid(room) || !room_role_matches(room->kind, RoRoF_CratesStorage) || room->owner != spdigtng->owner) return 0;
+    const struct StructureList *slist = get_list_for_thing_class(TCls_Object);
     unsigned long k = 0;
-    long i = slist->index;
-    while (i > 0)
+    for (long i = slist->index; i > 0; )
     {
-        struct Thing* thing = thing_get(i);
-        TRACE_THING(thing);
-        if (thing_is_invalid(thing))
-          break;
+        struct Thing *thing = thing_get(i);
+        if (thing_is_invalid(thing)) break;
         i = thing->next_of_class;
-        // Per-thing code
-        if ( thing_is_trap_crate(thing) )
+        if (thing_is_trap_crate(thing) && !thing_is_dragged_or_pulled(thing) && get_room_thing_is_on(thing) == room)
         {
-          if ( ((thing->state_flags & TF1_IsDragged1) == 0) && (get_room_thing_is_on(thing) == room) )
-          {
-              struct Thing* traptng = check_for_empty_trap_for_imp(spdigtng, crate_thing_to_workshop_item_model(thing));
-              if (!thing_is_invalid(traptng) && !imp_will_soon_be_getting_object(spdigtng->owner, thing))
-              {
-                  if (setup_person_move_to_coord(spdigtng, &thing->mappos, NavRtF_Default))
-                  {
-                      struct CreatureControl* cctrl = creature_control_get_from_thing(spdigtng);
-                      spdigtng->continue_state = CrSt_CreaturePicksUpTrapObject;
-                      cctrl->pickup_object_id = thing->index;
-                      cctrl->arming_thing_id = traptng->index;
-                      return true;
-                  }
-              }
-          }
+            if (worker_assign_crate_to_trap(spdigtng, thing, false)) return true;
         }
-        // Per-thing code ends
-        k++;
-        if (k > slist->count)
-        {
-          ERRORLOG("Infinite loop detected when sweeping things list");
-          break;
-        }
+        if (++k > slist->count) { ERRORLOG("Infinite loop detected when sweeping things list"); break; }
     }
-    return false;
+    return 0;
 }
 
 /**
@@ -1275,7 +983,7 @@ short imp_drops_gold(struct Thing *spdigtng)
     {
         if ((spdigtng->alloc_flags & TAlF_IsControlled) == 0)
         {
-            if (setup_head_for_empty_treasure_space(spdigtng, room)) {
+            if (check_out_imp_has_money_for_treasure_room(spdigtng)) {
                 spdigtng->continue_state = CrSt_ImpDropsGold;
                 return 1;
             }
@@ -1507,6 +1215,8 @@ short imp_toking(struct Thing *creatng)
  */
 TbBool creature_drop_thing_to_another_room(struct Thing *thing, struct Room *skiproom, RoomRole rrole)
 {
+    if (!thing_is_creature_digger(thing))
+    {
     struct Coord3d pos;
     TRACE_THING(thing);
     struct Room* ownroom = find_nearest_room_of_role_for_thing_with_spare_capacity(thing, thing->owner, rrole, NavRtF_Default, 1);
@@ -1526,6 +1236,17 @@ TbBool creature_drop_thing_to_another_room(struct Thing *thing, struct Room *ski
         return false;
     }
     return true;
+    }
+    struct Coord3d pos;
+    struct CreatureControl *ctrl = creature_control_get_from_thing(thing);
+    struct Thing *target = thing_get(ctrl->dragtng_idx);
+    struct Room *room = worker_find_delivery_room(thing, &thing->mappos, rrole, target, skiproom, &pos, NULL);
+    if (room_is_invalid(room))
+    {
+        WARNLOG("Couldn't find a new %s for object dragged by %s owned by %d",room_role_code_name(rrole),thing_model_name(thing),(int)thing->owner);
+        return false;
+    }
+    return setup_person_move_backwards_to_coord(thing, &pos, NavRtF_Physical);
 }
 
 TbBool set_creature_being_dragged_by(struct Thing *dragtng, struct Thing *thing)
@@ -1592,7 +1313,7 @@ short creature_pick_up_unconscious_body(struct Thing *thing)
          set_start_state(thing);
          return 0;
     }
-    struct Room* dstroom = find_nearest_room_of_role_for_thing_with_spare_capacity(thing, thing->owner, RoRoF_Prison, NavRtF_Default, 1);
+    struct Room* dstroom = worker_find_delivery_room(thing, &thing->mappos, RoRoF_Prison, picktng, NULL, &pos, NULL);
     if (room_is_invalid(dstroom))
     {
         // Check why the treasure room search failed and inform the player
@@ -1600,13 +1321,7 @@ short creature_pick_up_unconscious_body(struct Thing *thing)
         set_start_state(thing);
         return 0;
     }
-    if (!find_random_valid_position_for_thing_in_room(thing, dstroom, &pos))
-    {
-        WARNLOG("Player %d can't pick %s - no position within %s to store it",(int)thing->owner,thing_model_name(picktng),room_role_code_name(RoRoF_Prison));
-        set_start_state(thing);
-        return 0;
-    }
-    if (!setup_person_move_backwards_to_coord(thing, &pos, NavRtF_Default))
+    if (!setup_person_move_backwards_to_coord(thing, &pos, NavRtF_Physical))
     {
         SYNCDBG(8,"Cannot drag %s to (%d,%d)",thing_model_name(picktng),(int)pos.x.stl.num,(int)pos.y.stl.num);
         set_start_state(thing);
@@ -1639,8 +1354,6 @@ short creature_save_unconscious_creature(struct Thing *thing)
      struct Coord3d pos;
      struct CreatureControl* cctrl = creature_control_get_from_thing(thing);
      struct Thing* picktng = thing_get(cctrl->pickup_creature_id);
-     struct CreatureControl* cctrlpicktng = creature_control_get_from_thing(picktng);
-     struct Thing* lairtng = thing_get(cctrlpicktng->lairtng_idx);
      TRACE_THING(picktng);
 
      if (!thing_exists(picktng) || (picktng->active_state != CrSt_CreatureUnconscious) || thing_is_dragged_or_pulled(picktng) || (get_chessboard_distance(&thing->mappos, &picktng->mappos) >= 512))
@@ -1650,44 +1363,12 @@ short creature_save_unconscious_creature(struct Thing *thing)
          return 0;
     }
 
-    struct Room* dstroom = get_creature_lair_room(picktng);
-    //if creature doesn't have a lair but need one
-    if (room_is_invalid(dstroom) && creature_can_do_healing_sleep(picktng) && game.conf.rules[thing->owner].workers.drag_to_lair == 2)
+    if (worker_delivery_length(thing, &thing->mappos, picktng, INVALID_THING, DigTsk_SaveUnconscious, &pos) < 0)
     {
-        dstroom = get_best_new_lair_for_creature(picktng);
-        //send special digger directly at the right place for the lair-totem of the creature
-        if (!setup_head_for_random_unused_lair_subtile(thing, dstroom))
-        {
-            set_start_state(thing);
-            return 0;
-        }
-        // we still need the position to let him walk backwards
-        pos.x.val = cctrl->moveto_pos.x.val;
-        pos.y.val = cctrl->moveto_pos.y.val;
-        pos.z.val = cctrl->moveto_pos.z.val;
+        set_start_state(thing);
+        return 0;
     }
-    //creature have already a lair-room
-    else{
-        if (room_is_invalid(dstroom))
-        {
-            set_start_state(thing);
-            return 0;
-        }
-        if (!find_lair_totem_at(lairtng->mappos.x.stl.num,lairtng->mappos.y.stl.num))
-        {
-            WARNLOG("Player %d can't pick %s - no position within %s to store it",(int)thing->owner,thing_model_name(picktng),room_role_code_name(RoRoF_Prison));
-            set_start_state(thing);
-            return 0;
-        }
-        if (!creature_can_do_healing_sleep(picktng))
-        {
-            set_start_state(thing);
-            return 0;
-        }
-        pos = lairtng->mappos;
-    }
-
-    if (!setup_person_move_backwards_to_coord(thing, &pos, NavRtF_Default))
+    if (!setup_person_move_backwards_to_coord(thing, &pos, NavRtF_Physical))
         {
             SYNCDBG(8,"Cannot drag %s to (%u,%u)",thing_model_name(picktng), pos.x.stl.num, pos.y.stl.num);
             set_start_state(thing);
@@ -1711,27 +1392,21 @@ short creature_picks_up_corpse(struct Thing *creatng)
         set_start_state(creatng);
         return 0;
     }
-    struct Room* dstroom = find_nearest_room_of_role_for_thing_with_spare_capacity(creatng, creatng->owner, RoRoF_DeadStorage, NavRtF_Default, 1);
+    struct Room* dstroom = worker_find_delivery_room(creatng, &creatng->mappos, RoRoF_DeadStorage, picktng, NULL, &pos, NULL);
     if (room_is_invalid(dstroom))
     {
         // Check why the treasure room search failed and inform the player
-        update_cannot_find_room_of_role_wth_spare_capacity_event(creatng->owner, creatng, RoRoF_Prison);
+        update_cannot_find_room_of_role_wth_spare_capacity_event(creatng->owner, creatng, RoRoF_DeadStorage);
         set_start_state(creatng);
         return 0;
     }
-    if (!find_random_valid_position_for_thing_in_room_avoiding_object(creatng, dstroom, &pos) )
-    {
-        WARNLOG("Player %d can't pick %s - no position within %s to store it",(int)creatng->owner,thing_model_name(picktng),room_role_code_name(RoRoF_DeadStorage));
-        set_start_state(creatng);
-        return 0;
-    }
-    creature_drag_object(creatng, picktng);
-    if (!setup_person_move_backwards_to_coord(creatng, &pos, NavRtF_Default))
+    if (!setup_person_move_backwards_to_coord(creatng, &pos, NavRtF_Physical))
     {
         SYNCDBG(8,"Cannot move to (%d,%d)",(int)pos.x.stl.num, (int)pos.y.stl.num);
         set_start_state(creatng);
         return 0;
     }
+    creature_drag_object(creatng, picktng);
     creatng->continue_state = CrSt_CreatureDropsCorpseInGraveyard;
     return 1;
 }
@@ -1754,10 +1429,16 @@ short creature_picks_up_spell_object(struct Thing *creatng)
         return 0;
     }
     struct Room* enmroom = get_room_thing_is_on(picktng);
-    struct Room* dstroom = find_nearest_room_of_role_for_thing_with_spare_capacity(creatng, creatng->owner, RoRoF_PowersStorage, NavRtF_Default, 1);
-    if ( room_is_invalid(dstroom) || !find_random_valid_position_for_thing_in_room_avoiding_object(creatng, dstroom, &pos) )
+    struct Room* dstroom = worker_find_delivery_room(creatng, &creatng->mappos, RoRoF_PowersStorage, picktng, NULL, &pos, NULL);
+    if ( room_is_invalid(dstroom) )
     {
         WARNLOG("Player %d can't pick %s - doesn't have proper %s to store it",(int)creatng->owner,thing_model_name(picktng),room_role_code_name(RoRoF_PowersStorage));
+        set_start_state(creatng);
+        return 0;
+    }
+    if (!setup_person_move_backwards_to_coord(creatng, &pos, NavRtF_Physical))
+    {
+        SYNCDBG(8,"Cannot move to (%d,%d)",(int)pos.x.stl.num, (int)pos.y.stl.num);
         set_start_state(creatng);
         return 0;
     }
@@ -1769,12 +1450,6 @@ short creature_picks_up_spell_object(struct Thing *creatng)
     // Create event to inform player about the spell or special (need to be done before pickup due to ownership changes)
     update_library_object_pickup_event(creatng, picktng);
     creature_drag_object(creatng, picktng);
-    if (!setup_person_move_backwards_to_coord(creatng, &pos, NavRtF_Default))
-    {
-        SYNCDBG(8,"Cannot move to (%d,%d)",(int)pos.x.stl.num, (int)pos.y.stl.num);
-        set_start_state(creatng);
-        return 0;
-    }
     creatng->continue_state = CrSt_CreatureDropsSpellObjectInLibrary;
     return 1;
 }
@@ -1795,15 +1470,15 @@ short creature_picks_up_crate_for_workshop(struct Thing *creatng)
         return 0;
     }
     // Find room to drag the crate to
-    struct Room* dstroom = find_nearest_room_of_role_for_thing_with_spare_item_capacity(creatng, creatng->owner, RoRoF_CratesStorage, NavRtF_Default);
-    if ( room_is_invalid(dstroom) || !find_random_valid_position_for_thing_in_room_avoiding_object(creatng, dstroom, &pos) )
+    struct Room* dstroom = worker_find_delivery_room(creatng, &creatng->mappos, RoRoF_CratesStorage, cratetng, NULL, &pos, NULL);
+    if ( room_is_invalid(dstroom) )
     {
         WARNLOG("Player %d can't pick %s - doesn't have proper %s to store it",(int)creatng->owner,thing_model_name(cratetng),room_role_code_name(RoRoF_CratesStorage));
         set_start_state(creatng);
         return 0;
     }
     // Initialize dragging
-    if (!setup_person_move_backwards_to_coord(creatng, &pos, NavRtF_Default))
+    if (!setup_person_move_backwards_to_coord(creatng, &pos, NavRtF_Physical))
     {
         set_start_state(creatng);
         return 0;
@@ -1843,6 +1518,7 @@ short creature_picks_up_trap_object(struct Thing *thing)
         set_start_state(thing);
         return 0;
     }
+    if (traptng->trap.num_shots != 0 || traptng->owner != thing->owner) { set_start_state(thing); return 0; }
     if (get_chessboard_distance(&thing->mappos, &cratetng->mappos) >= 512)
     {
         WARNLOG("The %s index %d was supposed to be near %s index %d for pickup, but it's too far",thing_model_name(cratetng),(int)cratetng->index,thing_model_name(thing),(int)thing->index);
@@ -1850,7 +1526,7 @@ short creature_picks_up_trap_object(struct Thing *thing)
         set_start_state(thing);
         return 0;
     }
-    if ( !setup_person_move_backwards_to_coord(thing, &traptng->mappos, NavRtF_Default) )
+    if ( !setup_person_move_backwards_to_coord(thing, &traptng->mappos, NavRtF_Physical) )
     {
         WARNLOG("Cannot deliver crate to position of %s index %d",thing_model_name(traptng),(int)traptng->index);
         cctrl->arming_thing_id = 0;

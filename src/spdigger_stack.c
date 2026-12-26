@@ -53,6 +53,8 @@
 #include "gui_soundmsgs.h"
 #include "front_simple.h"
 #include "game_legacy.h"
+#include "player_instances.h"
+#include "ariadne.h"
 #include "post_inc.h"
 
 #ifdef __cplusplus
@@ -134,7 +136,7 @@ long find_reachable_imp_tasks_excluding_start(struct Thing *creatng, SpDiggerTas
     {
         const struct DiggerStack *dstack;
         dstack = &dungeon->digger_stack[n];
-        if (dstack->task_type != excl_task_type) {
+        if (dstack->task_type != excl_task_type && dstack->task_type != DigTsk_None) {
             MapSubtlCoord stl_x = 0, stl_y = 0;
             if (dstack->task_type == DigTsk_DigOrMine) {
                  if (check_place_to_dig_and_get_position(creatng, dstack->stl_num, &stl_x, &stl_y)) {
@@ -148,7 +150,7 @@ long find_reachable_imp_tasks_excluding_start(struct Thing *creatng, SpDiggerTas
                 pos.y.val = subtile_coord_center(stl_y);
                 pos.z.val = get_thing_height_at(creatng, &pos);
 
-                if (creature_can_navigate_to_with_storage(creatng, &pos, NavRtF_Default)) {
+                if (creature_route_length(creatng, &creatng->mappos, &pos, NavRtF_Physical) >= 0) {
                     return n;
                 }
             }
@@ -257,98 +259,488 @@ TbBool imp_will_soon_be_working_at_excluding(const struct Thing *creatng, MapSub
     return false;
 }
 
-TbBool imp_will_soon_be_getting_object(PlayerNumber plyr_idx, const struct Thing *objtng)
+// 1.27: derive reservations from the existing creature states. No save fields.
+// A turn-local index replaces repeated full digger-list scans. New autonomous
+// assignments are inserted immediately, and old claims are validated on read.
+#define WORKER_GOLD_SLOTS 4096u
+#define WORKER_RETRY_SLOTS 4096u
+#define WORKER_RETRY_TURNS 8u
+struct WorkerGoldClaim { uint32_t key; int64_t capacity; };
+struct WorkerClaims {
+    GameTurn turn;
+    uint32_t revision;
+    TbBool valid;
+    ThingIndex object[THINGS_COUNT];
+    ThingIndex trap[THINGS_COUNT];
+    struct WorkerGoldClaim gold[WORKER_GOLD_SLOTS];
+};
+static struct WorkerClaims worker_claims[PLAYERS_COUNT];
+
+static TbBool worker_can_act(const struct Thing *worker)
 {
-    const struct Thing *spdigtng;
-    const struct CreatureControl *cctrl;
-    const struct Dungeon *dungeon;
-    unsigned long k;
-    int i;
-    SYNCDBG(8,"Starting");
-    dungeon = get_players_num_dungeon(plyr_idx);
-    k = 0;
-    i = dungeon->digger_list_start;
-    while (i != 0)
-    {
-        spdigtng = thing_get(i);
-        TRACE_THING(spdigtng);
-        cctrl = creature_control_get_from_thing(spdigtng);
-        if (thing_is_invalid(spdigtng) || creature_control_invalid(cctrl))
-        {
-            ERRORLOG("Jump to invalid creature detected");
-            break;
-        }
-        i = cctrl->players_next_creature_idx;
-        // Thing list loop body
-        if (cctrl->pickup_object_id == objtng->index)
-        {
-            CrtrStateId crstate;
-            crstate = get_creature_state_besides_interruptions(spdigtng);
-            if (crstate == CrSt_CreaturePicksUpTrapObject)
-                return true;
-            if (crstate == CrSt_CreatureArmsTrap)
-                return true;
-            if (crstate == CrSt_CreaturePicksUpCrateForWorkshop)
-                return true;
-            if (crstate == CrSt_CreaturePicksUpSpellObject)
-                return true;
-            // Note that picking up gold pile does not currently fill pickup_object_id, so can't be checked here
-        }
-        // Thing list loop body ends
-        k++;
-        if (k > CREATURES_COUNT)
-        {
-            ERRORLOG("Infinite loop detected when sweeping creatures list");
-            break;
-        }
-    }
-    SYNCDBG(19,"Finished");
-    return false;
+    return thing_exists(worker) && thing_is_creature_digger(worker) &&
+        !thing_is_picked_up(worker) && !creature_is_being_unconscious(worker) &&
+        !creature_is_dying(worker) && !thing_is_dragged_or_pulled(worker) &&
+        !is_thing_directly_controlled(worker);
 }
 
-/** Returns if the player owns any digger who is working on re-arming given trap.
- *
- * @param traptng The trap that needs re-arming.
- * @return
- */
-TbBool imp_will_soon_be_arming_trap(struct Thing *traptng)
+static long worker_free_gold_capacity(const struct Thing *worker)
 {
-    struct Dungeon *dungeon;
-    struct Thing *thing;
-    struct CreatureControl *cctrl;
-    long crstate;
-    long i;
-    unsigned long k;
-    dungeon = get_dungeon(traptng->owner);
-    k = 0;
-    i = dungeon->digger_list_start;
-    while (i > 0)
+    const struct CreatureModelConfig *conf = creature_stats_get_from_thing(worker);
+    return max(0, (long)conf->gold_hold - worker->creature.gold_carried);
+}
+
+static ThingIndex worker_pickup_claim(const struct Thing *worker, const struct CreatureControl *ctrl)
+{
+    switch (get_creature_state_besides_interruptions(worker))
     {
-        thing = thing_get(i);
-        if (thing_is_invalid(thing))
-            break;
-        cctrl = creature_control_get_from_thing(thing);
-        i = cctrl->players_next_creature_idx;
-        // Per-thing code
-        if (cctrl->arming_thing_id == traptng->index)
+    case CrSt_CreaturePickUpUnconsciousBody:
+    case CrSt_CreatureSaveUnconsciousCreature:
+        return ctrl->pickup_creature_id;
+    case CrSt_CreaturePicksUpCorpse:
+    case CrSt_CreaturePicksUpSpellObject:
+    case CrSt_CreaturePicksUpCrateForWorkshop:
+    case CrSt_CreaturePicksUpTrapObject:
+        return ctrl->pickup_object_id;
+    case CrSt_CreatureDropBodyInPrison:
+    case CrSt_CreatureDropBodyInLair:
+    case CrSt_CreatureDropsCorpseInGraveyard:
+    case CrSt_CreatureDropsSpellObjectInLibrary:
+    case CrSt_CreatureDropsCrateInWorkshop:
+    case CrSt_CreatureArmsTrap:
+        return ctrl->dragtng_idx;
+    default: return 0;
+    }
+}
+
+static ThingIndex worker_trap_claim(const struct Thing *worker, const struct CreatureControl *ctrl)
+{
+    CrtrStateId state = get_creature_state_besides_interruptions(worker);
+    return (state == CrSt_CreaturePicksUpTrapObject || state == CrSt_CreatureArmsTrap) ? ctrl->arming_thing_id : 0;
+}
+
+static struct WorkerGoldClaim *worker_gold_slot(struct WorkerClaims *claims, MapSubtlCoord x, MapSubtlCoord y)
+{
+    uint32_t key = (uint32_t)get_subtile_number(x,y) + 1u;
+    unsigned int slot = (key * 2654435761u) & (WORKER_GOLD_SLOTS-1);
+    for (unsigned int i = 0; i < WORKER_GOLD_SLOTS; i++, slot = (slot+1)&(WORKER_GOLD_SLOTS-1))
+    {
+        struct WorkerGoldClaim *entry = &claims->gold[slot];
+        if (entry->key == key || entry->key == 0) return entry;
+    }
+    return NULL;
+}
+
+static void worker_claim_insert(struct WorkerClaims *claims, const struct Thing *worker, const struct CreatureControl *ctrl)
+{
+    ThingIndex target = worker_pickup_claim(worker, ctrl);
+    if (target > 0 && target < THINGS_COUNT) claims->object[target] = worker->index;
+    target = worker_trap_claim(worker, ctrl);
+    if (target > 0 && target < THINGS_COUNT) claims->trap[target] = worker->index;
+    if (get_creature_state_besides_interruptions(worker) == CrSt_ImpPicksUpGoldPile)
+    {
+        const struct Coord3d *pos = &worker->mappos;
+        if (worker->active_state == CrSt_MoveToPosition || worker->active_state == CrSt_CreatureSlapCowers)
+            pos = &ctrl->moveto_pos;
+        struct WorkerGoldClaim *entry = worker_gold_slot(claims, pos->x.stl.num, pos->y.stl.num);
+        if (entry != NULL)
         {
-            crstate = get_creature_state_besides_interruptions(thing);
-            if (crstate == CrSt_CreaturePicksUpTrapObject) {
-                return true;
-            }
-            if (crstate == CrSt_CreatureArmsTrap) {
-                return true;
-            }
-        }
-        // Per-thing code ends
-        k++;
-        if (k > THINGS_COUNT)
-        {
-            ERRORLOG("Infinite loop detected when sweeping things list");
-            break;
+            entry->key = (uint32_t)get_subtile_number(pos->x.stl.num, pos->y.stl.num) + 1u;
+            entry->capacity += worker_free_gold_capacity(worker);
         }
     }
-    return false;
+}
+
+static struct WorkerClaims *worker_claim_refresh(PlayerNumber owner)
+{
+    if (owner < 0 || owner >= PLAYERS_COUNT) return NULL;
+    struct WorkerClaims *claims = &worker_claims[owner];
+    GameTurn now = get_gameturn();
+    uint32_t revision = ariadne_route_query_revision();
+    if (claims->valid && claims->turn == now && claims->revision == revision) return claims;
+    memset(claims, 0, sizeof(*claims));
+    claims->turn = now;
+    claims->revision = revision;
+    claims->valid = true;
+    const struct Dungeon *dungeon = get_dungeon(owner);
+    if (dungeon_invalid(dungeon)) return claims;
+    unsigned int visited = 0;
+    for (ThingIndex idx = dungeon->digger_list_start; idx != 0; )
+    {
+        const struct Thing *worker = thing_get(idx);
+        const struct CreatureControl *ctrl = creature_control_get_from_thing(worker);
+        if (thing_is_invalid(worker) || creature_control_invalid(ctrl))
+        { ERRORLOG("Jump to invalid creature detected"); break; }
+        idx = ctrl->players_next_creature_idx;
+        if (++visited > CREATURES_COUNT)
+        { ERRORLOG("Infinite loop detected when sweeping creatures list"); break; }
+        if (worker_can_act(worker)) worker_claim_insert(claims, worker, ctrl);
+    }
+    return claims;
+}
+
+static TbBool worker_has_claim(PlayerNumber owner, const struct Thing *target, TbBool trap)
+{
+    if (thing_is_invalid(target) || target->index >= THINGS_COUNT) return false;
+    struct WorkerClaims *claims = worker_claim_refresh(owner);
+    if (claims == NULL) return false;
+    ThingIndex idx = trap ? claims->trap[target->index] : claims->object[target->index];
+    if (idx == 0) return false;
+    const struct Thing *worker = thing_get(idx);
+    if (worker_can_act(worker) && worker->owner == owner)
+    {
+        const struct CreatureControl *ctrl = creature_control_get_from_thing(worker);
+        if (!creature_control_invalid(ctrl) &&
+            (trap ? worker_trap_claim(worker, ctrl) : worker_pickup_claim(worker, ctrl)) == target->index)
+            return true;
+    }
+    // Old save may contain duplicate assignments; rebuild before clearing a stale claim.
+    claims->valid = false;
+    claims = worker_claim_refresh(owner);
+    return claims != NULL && (trap ? claims->trap[target->index] : claims->object[target->index]) != 0;
+}
+
+TbBool imp_will_soon_be_getting_object(PlayerNumber owner, const struct Thing *objtng)
+{
+    return worker_has_claim(owner, objtng, false);
+}
+
+TbBool imp_will_soon_be_arming_trap(struct Thing *traptng)
+{
+    return worker_has_claim(traptng->owner, traptng, true);
+}
+
+static int64_t worker_gold_at(const struct Thing *target)
+{
+    struct Map *block = get_map_block_at(target->mappos.x.stl.num, target->mappos.y.stl.num);
+    int64_t gold = 0;
+    unsigned int visited = 0;
+    for (ThingIndex idx = get_mapwho_thing_index(block); idx != 0; )
+    {
+        const struct Thing *obj = thing_get(idx);
+        if (thing_is_invalid(obj)) { ERRORLOG("Jump to invalid thing detected"); break; }
+        idx = obj->next_on_mapblk;
+        if (++visited > THINGS_COUNT) { ERRORLOG("Infinite loop detected when sweeping things list"); break; }
+        if (object_is_gold_pile(obj) && !thing_is_picked_up(obj) && !thing_is_dragged_or_pulled(obj))
+            gold += max(0,obj->valuable.gold_stored);
+    }
+    return gold;
+}
+
+static TbBool worker_gold_needs_carrier(PlayerNumber owner, const struct Thing *target)
+{
+    struct WorkerClaims *claims = worker_claim_refresh(owner);
+    if (claims == NULL) return false;
+    struct WorkerGoldClaim *entry = worker_gold_slot(claims, target->mappos.x.stl.num, target->mappos.y.stl.num);
+    return worker_gold_at(target) > (entry != NULL ? entry->capacity : 0);
+}
+
+// Capacity and placement checks apply from the actual pickup point. A full or
+// absent room is distinct from a room that cannot be reached by this worker.
+static TbBool worker_room_capacity(const struct Room *room, RoomRole role, const struct Thing *target)
+{
+    if (role == RoRoF_LairStorage)
+        return target != NULL && room_has_enough_free_capacity_for_creature_job(room, target, Job_TAKE_SLEEP);
+    if (role == RoRoF_PowersStorage || role == RoRoF_CratesStorage)
+        return room->capacity_used_for_storage < room->total_capacity && room->used_capacity < room->total_capacity;
+    return room->used_capacity < room->total_capacity;
+}
+
+struct Room *worker_find_delivery_room(const struct Thing *worker, const struct Coord3d *from,
+    RoomRole role, const struct Thing *target, const struct Room *skip, struct Coord3d *pos, long *length)
+{
+    struct Dungeon *dungeon = get_dungeon(worker->owner);
+    struct Room *best_room = INVALID_ROOM;
+    long best = INT32_MAX;
+    unsigned char point_kind = WorkerRoomPoint_Any;
+    if (role == RoRoF_DeadStorage || role == RoRoF_PowersStorage || role == RoRoF_CratesStorage)
+        point_kind = WorkerRoomPoint_Storage;
+    else if (role == RoRoF_LairStorage) point_kind = WorkerRoomPoint_Lair;
+    else if (role == RoRoF_GoldStorage) point_kind = WorkerRoomPoint_Gold;
+    if (dungeon_invalid(dungeon)) return best_room;
+    // Keep the normal creature's preferred lair when it is a usable destination.
+    if (role == RoRoF_LairStorage && target != NULL)
+    {
+        struct Room *preferred = get_best_new_lair_for_creature((struct Thing *)target);
+        if (!room_is_invalid(preferred) && preferred != skip && worker_room_capacity(preferred, role, target))
+        {
+            long d = find_worker_delivery_position(worker, preferred, from, point_kind, INT32_MAX, pos);
+            if (d >= 0) { if (length != NULL) *length = d; return preferred; }
+        }
+    }
+    for (RoomKind kind = 0; kind < game.conf.slab_conf.room_types_count; kind++)
+    {
+        if (!room_role_matches(kind, role)) continue;
+        unsigned int visited = 0;
+        for (RoomIndex idx = dungeon->room_list_start[kind]; idx != 0; )
+        {
+            struct Room *room = room_get(idx);
+            if (room_is_invalid(room)) { ERRORLOG("Jump to invalid room detected"); break; }
+            idx = room->next_of_owner;
+            if (++visited > ROOMS_COUNT) { ERRORLOG("Infinite loop detected when sweeping rooms list"); break; }
+            if (room == skip || !worker_room_capacity(room, role, target)) continue;
+            struct Coord3d candidate;
+            long d = find_worker_delivery_position(worker, room, from, point_kind, best, &candidate);
+            if (d >= 0 && d < best) { best = d; best_room = room; if (pos != NULL) *pos = candidate; }
+        }
+    }
+    if (length != NULL) *length = room_is_invalid(best_room) ? -1 : best;
+    return best_room;
+}
+
+static RoomRole worker_task_role(SpDiggerTaskType task)
+{
+    switch (task)
+    {
+    case DigTsk_PickUpUnconscious: return RoRoF_Prison;
+    case DigTsk_SaveUnconscious: return RoRoF_LairStorage;
+    case DigTsk_PickUpCorpse: return RoRoF_DeadStorage;
+    case DigTsk_PicksUpSpellBook: return RoRoF_PowersStorage;
+    case DigTsk_PicksUpCrateForWorkshop: return RoRoF_CratesStorage;
+    case DigTsk_PicksUpGoldPile: return RoRoF_GoldStorage;
+    default: return 0;
+    }
+}
+
+static CrtrStateId worker_task_state(SpDiggerTaskType task)
+{
+    switch (task)
+    {
+    case DigTsk_PickUpUnconscious: return CrSt_CreaturePickUpUnconsciousBody;
+    case DigTsk_SaveUnconscious: return CrSt_CreatureSaveUnconsciousCreature;
+    case DigTsk_PickUpCorpse: return CrSt_CreaturePicksUpCorpse;
+    case DigTsk_PicksUpSpellBook: return CrSt_CreaturePicksUpSpellObject;
+    case DigTsk_PicksUpCrateForWorkshop: return CrSt_CreaturePicksUpCrateForWorkshop;
+    case DigTsk_PicksUpCrateToArm: return CrSt_CreaturePicksUpTrapObject;
+    case DigTsk_PicksUpGoldPile: return CrSt_ImpPicksUpGoldPile;
+    default: return CrSt_Unused;
+    }
+}
+
+static struct Coord3d worker_pickup_position(const struct Thing *worker, const struct Thing *target)
+{
+    struct Coord3d p;
+    set_coords_to_subtile_center(&p, target->mappos.x.stl.num, target->mappos.y.stl.num, worker->mappos.z.val);
+    p.z.val = get_thing_height_at(worker, &p);
+    return p;
+}
+
+// Existing lair is a fixed delivery target, not a room to be reselected.
+long worker_delivery_length(const struct Thing *worker, const struct Coord3d *from, const struct Thing *target,
+    const struct Thing *trap, SpDiggerTaskType task, struct Coord3d *pos)
+{
+    if (task == DigTsk_PicksUpCrateToArm)
+    {
+        if (thing_is_invalid(trap) || trap->class_id != TCls_Trap || trap->owner != worker->owner || trap->trap.num_shots != 0)
+            return -1;
+        struct Coord3d p = worker_pickup_position(worker, trap);
+        long d = creature_route_length(worker, from, &p, NavRtF_Physical);
+        if (d >= 0 && pos != NULL) *pos = p;
+        return d;
+    }
+    if (task == DigTsk_SaveUnconscious)
+    {
+        if (!creature_can_do_healing_sleep(target) || !game.conf.rules[worker->owner].workers.drag_to_lair) return -1;
+        struct Room *lair = get_creature_lair_room(target);
+        if (!room_is_invalid(lair))
+        {
+            const struct CreatureControl *ctrl = creature_control_get_from_thing(target);
+            const struct Thing *totem = thing_get(ctrl->lairtng_idx);
+            if (thing_is_invalid(totem)) return -1;
+            struct Coord3d p = worker_pickup_position(worker, totem);
+            long d = creature_route_length(worker, from, &p, NavRtF_Physical);
+            if (d >= 0 && pos != NULL) *pos = p;
+            return d;
+        }
+        if (game.conf.rules[worker->owner].workers.drag_to_lair != 2) return -1;
+    }
+    RoomRole role = worker_task_role(task);
+    if (!role) return -1;
+    long length = -1;
+    worker_find_delivery_room(worker, from, role, target, NULL, pos, &length);
+    return length;
+}
+
+struct WorkerRetry {
+    GameTurn turn;
+    uint32_t revision;
+    ThingIndex target, trap;
+    int32_t creation, trap_creation;
+    SubtlCodedCoords tile;
+    PlayerNumber owner;
+    SpDiggerTaskType task;
+    TbBool valid;
+};
+static struct WorkerRetry worker_retries[WORKER_RETRY_SLOTS];
+
+static struct WorkerRetry *worker_retry_slot(PlayerNumber owner, const struct Thing *target, const struct Thing *trap, SpDiggerTaskType task)
+{
+    uint32_t key = ((uint32_t)target->index * 2654435761u) ^ ((uint32_t)owner * 16777619u) ^ ((uint32_t)task * 65537u);
+    if (!thing_is_invalid(trap)) key ^= (uint32_t)trap->index * 2246822519u;
+    return &worker_retries[key & (WORKER_RETRY_SLOTS-1)];
+}
+static TbBool worker_retry_matches(const struct WorkerRetry *retry, PlayerNumber owner, const struct Thing *target,
+    const struct Thing *trap, SpDiggerTaskType task)
+{
+    GameTurn now = get_gameturn();
+    return retry->valid && retry->owner == owner && retry->task == task && retry->target == target->index &&
+        retry->creation == target->creation_turn && retry->tile == get_subtile_number(target->mappos.x.stl.num,target->mappos.y.stl.num) &&
+        retry->trap == (thing_is_invalid(trap) ? 0 : trap->index) && retry->trap_creation == (thing_is_invalid(trap) ? 0 : trap->creation_turn) &&
+        retry->revision == ariadne_route_query_revision() && now >= retry->turn && now-retry->turn < WORKER_RETRY_TURNS;
+}
+
+struct WorkerCandidate { struct Thing *thing; long bound; };
+static int worker_candidate_compare(const void *pa, const void *pb)
+{
+    const struct WorkerCandidate *a = pa, *b = pb;
+    if (a->bound != b->bound) return a->bound < b->bound ? -1 : 1;
+    return (a->thing->index > b->thing->index) - (a->thing->index < b->thing->index);
+}
+static TbBool worker_available_for_dispatch(const struct Thing *worker)
+{
+    if (!worker_can_act(worker)) return false;
+    const struct CreatureControl *ctrl = creature_control_get_from_thing(worker);
+    if (creature_control_invalid(ctrl) || ctrl->digger.last_did_job != SDLstJob_None) return false;
+    return (worker->active_state == CrSt_ImpDoingNothing ||
+        (worker->active_state == CrSt_MoveToPosition && worker->continue_state == CrSt_ImpDoingNothing)) &&
+        get_gameturn()-ctrl->idle.start_gameturn > 1;
+}
+
+// The destination leg depends on the worker's physical profile, not where the
+// worker starts. Reuse it across candidates during this dispatch only.
+struct WorkerDeliveryMemo { int32_t sx, sy, sz, nav; ThingModel model; TbBool lava, flying; long length; };
+static long worker_memo_delivery(struct WorkerDeliveryMemo *memo, unsigned int *count,
+    const struct Thing *worker, const struct Coord3d *pickup, const struct Thing *target, const struct Thing *trap, SpDiggerTaskType task)
+{
+    struct WorkerDeliveryMemo key = {worker->clipbox_size_xy, worker->mappos.z.val, worker->clipbox_size_z, (uint16_t)thing_nav_block_sizexy(worker),
+        worker->model, creature_can_travel_over_lava(worker), !!(worker->movement_flags & TMvF_Flying), -1};
+    for (unsigned int i=0; i<*count; i++)
+    {
+        const struct WorkerDeliveryMemo *m = &memo[i];
+        if (m->sx==key.sx && m->sy==key.sy && m->sz==key.sz && m->nav==key.nav && m->model==key.model && m->lava==key.lava && m->flying==key.flying)
+            return m->length;
+    }
+    key.length = worker_delivery_length(worker, pickup, target, trap, task, NULL);
+    if (*count < 32) memo[(*count)++] = key;
+    return key.length;
+}
+
+// 0: no assignment; 1: requester assigned; 2: another available worker assigned.
+// Local manual drop requests keep their explicit worker and existing priority.
+long worker_assign_transport(struct Thing *requester, struct Thing *target, struct Thing *trap,
+    SpDiggerTaskType task, TbBool choose_best)
+{
+    if (!thing_exists(target) || thing_is_dragged_or_pulled(target) || thing_is_picked_up(target)) return 0;
+    PlayerNumber owner = requester->owner;
+    if (task == DigTsk_PicksUpGoldPile)
+    {
+        if (!worker_gold_needs_carrier(owner, target)) return 0;
+    }
+    else if (imp_will_soon_be_getting_object(owner, target)) return 0;
+    if (task == DigTsk_PicksUpCrateToArm && (thing_is_invalid(trap) || imp_will_soon_be_arming_trap(trap))) return 0;
+    struct WorkerRetry *retry = worker_retry_slot(owner, target, trap, task);
+    if (choose_best && worker_retry_matches(retry, owner, target, trap, task)) return 0;
+    RoomRole role = worker_task_role(task);
+    // Keep missing/full-room notifications; do not generate misleading "cannot
+    // reach room" warnings for an unassigned task with no physical route.
+    if (role && role != RoRoF_LairStorage)
+    {
+        struct Room *room = (role == RoRoF_PowersStorage || role == RoRoF_CratesStorage) ?
+            find_room_of_role_with_spare_room_item_capacity(owner,role) : find_room_of_role_with_spare_capacity(owner,role,1);
+        if (room_is_invalid(room))
+        {
+            update_cannot_find_room_of_role_wth_spare_capacity_event(owner, requester, role);
+            // Manual collection of loose gold into the worker's pocket is legal.
+            if (task != DigTsk_PicksUpGoldPile || choose_best) return 0;
+        }
+    }
+    struct WorkerCandidate candidates[CREATURES_COUNT];
+    unsigned int count = 0;
+    if (worker_can_act(requester)) candidates[count++] = (struct WorkerCandidate){requester,0};
+    if (choose_best)
+    {
+        struct Dungeon *dungeon = get_dungeon(owner);
+        unsigned int visited = 0;
+        if (!dungeon_invalid(dungeon)) for (ThingIndex idx = dungeon->digger_list_start; idx != 0; )
+        {
+            struct Thing *worker = thing_get(idx);
+            struct CreatureControl *ctrl = creature_control_get_from_thing(worker);
+            if (thing_is_invalid(worker) || creature_control_invalid(ctrl)) { ERRORLOG("Jump to invalid creature detected"); break; }
+            idx = ctrl->players_next_creature_idx;
+            if (++visited > CREATURES_COUNT) { ERRORLOG("Infinite loop detected when sweeping creatures list"); break; }
+            if (worker == requester || !worker_available_for_dispatch(worker) || count >= CREATURES_COUNT) continue;
+            candidates[count++] = (struct WorkerCandidate){worker,0};
+        }
+    }
+    for (unsigned int i=0; i<count; i++)
+    {
+        struct Thing *worker = candidates[i].thing;
+        struct Coord3d p = target->mappos;
+        p.x.val = subtile_coord_center(p.x.stl.num);
+        p.y.val = subtile_coord_center(p.y.stl.num);
+        candidates[i].bound = get_chessboard_distance(&worker->mappos,&p);
+    }
+    if (count > 1) qsort(candidates,count,sizeof(candidates[0]),worker_candidate_compare);
+    struct WorkerDeliveryMemo memo[32]; unsigned int memo_count=0;
+    struct Thing *best_worker = NULL;
+    long best = INT32_MAX;
+    for (unsigned int i=0; i<count; i++)
+    {
+        struct Thing *worker = candidates[i].thing;
+        if (candidates[i].bound >= best) break;
+        if (task == DigTsk_PicksUpGoldPile && worker_free_gold_capacity(worker) <= 0) continue;
+        struct Coord3d p = worker_pickup_position(worker,target);
+        if (thing_in_wall_at(worker,&p)) continue;
+        long delivery = worker_memo_delivery(memo,&memo_count,worker,&p,target,trap,task);
+        if (delivery < 0 && task == DigTsk_PicksUpGoldPile && !choose_best) delivery=0;
+        if (delivery < 0 || candidates[i].bound >= best-delivery) continue;
+        long pickup = creature_route_length(worker,&worker->mappos,&p,NavRtF_Physical);
+        if (pickup < 0 || pickup >= best-delivery) continue;
+        best = pickup+delivery;
+        best_worker = worker;
+    }
+    if (best_worker != NULL)
+    {
+        struct WorkerClaims *claims = worker_claim_refresh(owner);
+        if (setup_person_move_to_coord(best_worker,&target->mappos,NavRtF_Physical))
+        {
+            struct CreatureControl *ctrl = creature_control_get_from_thing(best_worker);
+            best_worker->continue_state = worker_task_state(task);
+            if (task == DigTsk_PickUpUnconscious || task == DigTsk_SaveUnconscious)
+                ctrl->pickup_creature_id = target->index;
+            else if (task != DigTsk_PicksUpGoldPile)
+                ctrl->pickup_object_id = target->index;
+            if (task == DigTsk_PicksUpCrateToArm) ctrl->arming_thing_id = trap->index;
+            if (claims != NULL) worker_claim_insert(claims,best_worker,ctrl);
+            retry->valid = false;
+            return best_worker == requester ? 1 : 2;
+        }
+    }
+    if (choose_best)
+    {
+        *retry = (struct WorkerRetry){get_gameturn(), ariadne_route_query_revision(),target->index,
+            thing_is_invalid(trap)?0:trap->index,target->creation_turn,thing_is_invalid(trap)?0:trap->creation_turn,
+            get_subtile_number(target->mappos.x.stl.num,target->mappos.y.stl.num),owner,task,true};
+    }
+    return 0;
+}
+
+long worker_assign_crate_to_trap(struct Thing *requester, struct Thing *crate, TbBool choose_best)
+{
+    const struct StructureList *list = get_list_for_thing_class(TCls_Trap);
+    unsigned int visited = 0;
+    for (ThingIndex idx = list->index; idx != 0; )
+    {
+        struct Thing *trap = thing_get(idx);
+        if (thing_is_invalid(trap)) { ERRORLOG("Jump to invalid thing detected"); break; }
+        idx = trap->next_of_class;
+        if (++visited > list->count) { ERRORLOG("Infinite loop detected when sweeping things list"); break; }
+        if (trap->owner != requester->owner || trap->trap.num_shots != 0 ||
+            trap->model != crate_thing_to_workshop_item_model(crate) || imp_will_soon_be_arming_trap(trap)) continue;
+        long result = worker_assign_transport(requester,crate,trap,DigTsk_PicksUpCrateToArm,choose_best);
+        if (result != 0) return result;
+    }
+    return 0;
 }
 
 void force_any_creature_dragging_owned_thing_to_drop_it(struct Thing *dragtng)
@@ -1127,7 +1519,7 @@ long check_out_undug_place(struct Thing *creatng)
             MapSubtlCoord mv_y;
             mv_x = 0; mv_y = 0;
             if (check_place_to_dig_and_get_position(creatng, task_pos, &mv_x, &mv_y)
-                && setup_person_move_to_position(creatng, mv_x, mv_y, NavRtF_Default))
+                && setup_person_move_to_position(creatng, mv_x, mv_y, NavRtF_Physical))
             {
                 cctrl->digger.task_idx = task_idx;
                 cctrl->digger.task_stl = task_pos;
@@ -1256,7 +1648,7 @@ long check_out_undug_area(struct Thing *thing)
     if (tsk_id < 0) {
         return 0;
     }
-    if (!setup_person_move_to_position(thing, stl_x, stl_y, NavRtF_Default)) {
+    if (!setup_person_move_to_position(thing, stl_x, stl_y, NavRtF_Physical)) {
         return 0;
     }
     struct Dungeon *dungeon;
@@ -2101,45 +2493,37 @@ TbBool add_object_for_trap_to_imp_stack(struct Dungeon *dungeon, struct Thing *a
 
 int add_empty_traps_to_imp_stack(struct Dungeon *dungeon, int max_tasks)
 {
-    SYNCDBG(18,"Starting");
-    int remain_num;
-    remain_num = max_tasks;
-    long i;
-    unsigned long k;
-    const struct StructureList *slist;
-    slist = get_list_for_thing_class(TCls_Trap);
-    k = 0;
-    i = slist->index;
-    while (i != 0)
+    const struct StructureList *traps = get_list_for_thing_class(TCls_Trap);
+    const struct StructureList *objects = get_list_for_thing_class(TCls_Object);
+    TbBool needs_crate[OBJECT_TYPES_MAX] = {0};
+    unsigned int visited = 0;
+    for (ThingIndex idx = traps->index; idx != 0; )
     {
-        struct Thing *thing;
-        thing = thing_get(i);
-        if (thing_is_invalid(thing))
-        {
-            ERRORLOG("Jump to invalid thing detected");
-            break;
-        }
-        i = thing->next_of_class;
-        // Thing list loop body
-        if ((dungeon->digger_stack_length >= DIGGER_TASK_MAX_COUNT) || (remain_num <= 0)) {
-            break;
-        }
-        if ((thing->trap.num_shots == 0) && (thing->owner == dungeon->owner))
-        {
-            if ( add_object_for_trap_to_imp_stack(dungeon, thing) ) {
-                remain_num--;
-            }
-        }
-        // Thing list loop body ends
-        k++;
-        if (k > THINGS_COUNT)
-        {
-            ERRORLOG("Infinite loop detected when sweeping things list");
-            break;
-        }
+        struct Thing *trap = thing_get(idx);
+        if (thing_is_invalid(trap)) { ERRORLOG("Jump to invalid thing detected"); break; }
+        idx = trap->next_of_class;
+        if (++visited > traps->count) { ERRORLOG("Infinite loop detected when sweeping things list"); break; }
+        if (trap->owner != dungeon->owner || trap->trap.num_shots != 0 || imp_will_soon_be_arming_trap(trap)) continue;
+        ThingModel model = trap_crate_object_model(trap->model);
+        if (model > 0 && model < OBJECT_TYPES_MAX) needs_crate[model] = true;
     }
-    SYNCDBG(8,"Done, added %d tasks",(int)(max_tasks-remain_num));
-    return (max_tasks-remain_num);
+    int added = 0;
+    visited = 0;
+    for (ThingIndex idx = objects->index; idx != 0 && added < max_tasks && dungeon->digger_stack_length < DIGGER_TASK_MAX_COUNT; )
+    {
+        struct Thing *crate = thing_get(idx);
+        if (thing_is_invalid(crate)) { ERRORLOG("Jump to invalid thing detected"); break; }
+        idx = crate->next_of_class;
+        if (++visited > objects->count) { ERRORLOG("Infinite loop detected when sweeping things list"); break; }
+        if (crate->model >= OBJECT_TYPES_MAX || !needs_crate[crate->model] || !thing_is_trap_crate(crate) ||
+            get_slab_owner_thing_is_on(crate) != dungeon->owner || thing_is_dragged_or_pulled(crate) ||
+            thing_is_picked_up(crate) || imp_will_soon_be_getting_object(dungeon->owner,crate)) continue;
+        SubtlCodedCoords tile = get_subtile_number(crate->mappos.x.stl.num,crate->mappos.y.stl.num);
+        if (find_in_dungeon_imp_stack_using_pos(tile, DigTsk_PicksUpCrateToArm,dungeon) != -1) continue;
+        add_to_dungeon_imp_stack_using_pos(tile,DigTsk_PicksUpCrateToArm,dungeon);
+        added++;
+    }
+    return added;
 }
 
 int add_unclaimed_traps_to_imp_stack(struct Dungeon *dungeon, int max_tasks)
@@ -2458,7 +2842,7 @@ long check_place_to_dig_and_get_position(struct Thing *thing, SubtlCodedCoords s
                         {
                           set_coords_to_subtile_center(&pos, stl_x, stl_y, 0);
                           pos.z.val = get_thing_height_at(thing, &pos);
-                          if (creature_can_navigate_to_with_storage(thing, &pos, NavRtF_Default))
+                          if (creature_route_length(thing, &thing->mappos, &pos, NavRtF_Physical) >= 0)
                           {
                               *retstl_x = stl_x;
                               *retstl_y = stl_y;
@@ -2712,14 +3096,15 @@ long check_out_imp_has_money_for_treasure_room(struct Thing *thing)
         return 0;
     }
     // Find a treasure room to drop the money
-    room = find_nearest_room_of_role_for_thing_with_spare_capacity(thing, thing->owner, RoRoF_GoldStorage, NavRtF_Default, 1);
+    struct Coord3d pos;
+    room = worker_find_delivery_room(thing, &thing->mappos, RoRoF_GoldStorage, NULL, NULL, &pos, NULL);
     if (room_is_invalid(room))
     {
         // Check why the treasure room search failed and inform the player
         update_cannot_find_room_of_role_wth_spare_capacity_event(thing->owner, thing, RoRoF_GoldStorage);
         return 0;
     }
-    if (setup_head_for_empty_treasure_space(thing, room))
+    if (setup_person_move_to_coord(thing, &pos, NavRtF_Physical))
     {
         thing->continue_state = CrSt_ImpDropsGold;
         return 1;
@@ -3013,48 +3398,72 @@ long check_out_worker_reinforce_wall(struct Thing *thing, struct DiggerStack *ds
     return 1;
 }
 
+// The stock stack identifies a tile, not a particular thing. Walk all
+// eligible targets on it so a reservation or failed route for one object
+// does not prevent assigning a different object at the same tile.
+static long worker_assign_stack_transport(struct Thing *worker, struct DiggerStack *task)
+{
+    MapSubtlCoord x = stl_num_decode_x(task->stl_num), y = stl_num_decode_y(task->stl_num);
+    struct Map *block = get_map_block_at(x,y);
+    unsigned int visited = 0;
+    TbBool found = false;
+    for (ThingIndex idx = get_mapwho_thing_index(block); idx != 0; )
+    {
+        struct Thing *target = thing_get(idx);
+        if (thing_is_invalid(target)) { ERRORLOG("Jump to invalid thing detected"); break; }
+        idx = target->next_on_mapblk;
+        if (++visited > THINGS_COUNT) { ERRORLOG("Infinite loop detected when sweeping things list"); break_mapwho_infinite_chain(block); break; }
+        TbBool eligible = false;
+        switch (task->task_type)
+        {
+        case DigTsk_PickUpUnconscious:
+        case DigTsk_SaveUnconscious:
+            eligible = thing_is_creature(target) && target->active_state == CrSt_CreatureUnconscious &&
+                ((target->owner == worker->owner) == (task->task_type == DigTsk_SaveUnconscious));
+            break;
+        case DigTsk_PickUpCorpse:
+            eligible = corpse_ready_for_collection(target);
+            break;
+        case DigTsk_PicksUpSpellBook:
+            eligible = creature_can_pickup_library_object_at_subtile(worker,x,y) &&
+                thing_can_be_picked_to_place_in_player_room_of_role(target,worker->owner,RoRoF_PowersStorage,TngFRPickF_Default);
+            break;
+        case DigTsk_PicksUpCrateForWorkshop:
+            eligible = thing_can_be_picked_to_place_in_player_room_of_role(target,worker->owner,RoRoF_CratesStorage,TngFRPickF_Default);
+            break;
+        case DigTsk_PicksUpCrateToArm:
+            eligible = thing_is_trap_crate(target) &&
+                thing_can_be_picked_to_place_in_player_room_of_role(target,worker->owner,RoRoF_CratesStorage,TngFRPickF_AllowStoredInOwnedRoom);
+            break;
+        default: break;
+        }
+        if (!eligible) continue;
+        found = true;
+        if (thing_is_picked_up(target) || thing_is_dragged_or_pulled(target) || imp_will_soon_be_getting_object(worker->owner,target)) continue;
+        if (task->task_type == DigTsk_PickUpCorpse &&
+            !thing_is_invalid(get_creature_in_range_who_is_enemy_of_able_to_attack_and_not_specdigger(
+                target->mappos.x.val,target->mappos.y.val,10,worker->owner))) continue;
+        long result = task->task_type == DigTsk_PicksUpCrateToArm ? worker_assign_crate_to_trap(worker,target,true) :
+            worker_assign_transport(worker,target,INVALID_THING,task->task_type,true);
+        if (result == 0) continue;
+        if (task->task_type == DigTsk_PicksUpCrateForWorkshop)
+        {
+            TbBool trap = thing_is_trap_crate(target);
+            EventIndex event = event_create_event_or_update_nearby_existing_event(subtile_coord_center(x),subtile_coord_center(y),
+                trap ? EvKind_TrapCrateFound : EvKind_DoorCrateFound, worker->owner,target->index);
+            if (event > 0 && is_my_player_number(worker->owner) && target->owner == game.neutral_player_num)
+                output_message(trap ? SMsg_DiscoveredTrap : SMsg_DiscoveredDoor,0);
+        }
+        return result == 1;
+    }
+    if (!found && task->task_type != DigTsk_PicksUpCrateToArm) { task->task_type = DigTsk_None; return -1; }
+    return 0;
+}
+
 long check_out_worker_pickup_unconscious(struct Thing *thing, struct DiggerStack *dstack)
 {
-    MapSubtlCoord stl_x;
-    MapSubtlCoord stl_y;
-    SYNCDBG(18,"Starting");
-    stl_x = stl_num_decode_x(dstack->stl_num);
-    stl_y = stl_num_decode_y(dstack->stl_num);
-    if (!player_has_room_of_role(thing->owner, RoRoF_Prison)) {
-        return 0;
-    }
-    if (!player_creature_tends_to(thing->owner, CrTend_Imprison)) {
-        return 0;
-    }
-    struct Thing *sectng;
-    sectng = check_place_to_pickup_unconscious_body(thing, stl_x, stl_y);
-    if (thing_is_invalid(sectng))
-    {
-        dstack->task_type = DigTsk_None;
-        return -1;
-    }
-    if (imp_will_soon_be_working_at_excluding(thing, stl_x, stl_y))
-    {
-        return 0;
-    }
-    struct Room * room;
-    room = find_nearest_room_of_role_for_thing_with_spare_capacity(thing, thing->owner, RoRoF_Prison, NavRtF_Default, 1);
-    if (room_is_invalid(room))
-    {
-        update_cannot_find_room_of_role_wth_spare_capacity_event(thing->owner, thing, RoRoF_Prison);
-        dstack->task_type = DigTsk_None;
-        return -1;
-    }
-    if (!setup_person_move_to_position(thing, stl_x, stl_y, NavRtF_Default))
-    {
-        // Do not delete the task - another digger might be able to reach it
-        return 0;
-    }
-    thing->continue_state = CrSt_CreaturePickUpUnconsciousBody;
-    struct CreatureControl *cctrl;
-    cctrl = creature_control_get_from_thing(thing);
-    cctrl->pickup_creature_id = sectng->index;
-    return 1;
+    if (!player_has_room_of_role(thing->owner, RoRoF_Prison) || !player_creature_tends_to(thing->owner, CrTend_Imprison)) return 0;
+    return worker_assign_stack_transport(thing,dstack);
 }
 
 /**
@@ -3069,291 +3478,31 @@ long check_out_worker_pickup_unconscious(struct Thing *thing, struct DiggerStack
  */
 long check_out_worker_save_unconscious(struct Thing *thing, struct DiggerStack *dstack)
 {
-    MapSubtlCoord stl_x;
-    MapSubtlCoord stl_y;
-    SYNCDBG(18,"Starting");
-    stl_x = stl_num_decode_x(dstack->stl_num);
-    stl_y = stl_num_decode_y(dstack->stl_num);
-    if(!game.conf.rules[thing->owner].workers.drag_to_lair)
-    {
-        return 0;
-    }
-    struct Thing *sectng;
-    sectng = check_place_to_save_unconscious_creature(thing, stl_x, stl_y);
-    if (thing_is_invalid(thing))
-    {
-        return 0;
-    }
-    if (thing_is_invalid(sectng))
-    {
-        dstack->task_type = DigTsk_None;
-        return -1;
-    }
-    if (imp_will_soon_be_working_at_excluding(thing, stl_x, stl_y))
-    {
-        return 0;
-    }
-    // check for the creature's lair
-    struct Room * room;
-    room = get_creature_lair_room(sectng);
-    // if no lair exist check if the creature can place one and look for best lair
-    if (room_is_invalid(room) && creature_can_do_healing_sleep(sectng) && game.conf.rules[thing->owner].workers.drag_to_lair == 2)
-    {
-        room = get_best_new_lair_for_creature(thing);
-        if (room_is_invalid(room)){
-            update_cannot_find_room_of_role_wth_spare_capacity_event(thing->owner, thing, RoRoF_CrHealSleep);
-        }
-    }
-    // if the creature already has a lair, move towards it
-    else if(get_creature_lair_room(sectng))
-    {
-        struct CreatureControl *cctrl_sectng = creature_control_get_from_thing(sectng);
-        struct Thing* lairtng = thing_get(cctrl_sectng->lairtng_idx);
-
-        if(!setup_person_move_to_coord(thing, &lairtng->mappos, NavRtF_Default))
-        {
-        // Do not delete the task - another digger might be able to reach it
-            return 0;
-        }
-    }
-    else
-    {
-        return 0;
-    }
-
-    //creature_can_navigate_to
-    if (room_is_invalid(room))
-    {
-        dstack->task_type = DigTsk_None;
-        return -1;
-    }
-    if (!setup_person_move_to_position(thing, stl_x, stl_y, NavRtF_Default))
-    {
-        // Do not delete the task - another digger might be able to reach it
-        return 0;
-    }
-    thing->continue_state = CrSt_CreatureSaveUnconsciousCreature;
-    struct CreatureControl *cctrl;
-    cctrl = creature_control_get_from_thing(thing);
-    cctrl->pickup_creature_id = sectng->index;
-    return 1;
+    if (!player_has_room_of_role(thing->owner, RoRoF_LairStorage) || !game.conf.rules[thing->owner].workers.drag_to_lair) return 0;
+    return worker_assign_stack_transport(thing,dstack);
 }
 
-long check_out_worker_pickup_corpse(struct Thing *creatng, struct DiggerStack *dstack)
+long check_out_worker_pickup_corpse(struct Thing *thing, struct DiggerStack *dstack)
 {
-    MapSubtlCoord stl_x;
-    MapSubtlCoord stl_y;
-    stl_x = stl_num_decode_x(dstack->stl_num);
-    stl_y = stl_num_decode_y(dstack->stl_num);
-    if (!player_has_room_of_role(creatng->owner, RoRoF_DeadStorage)) {
-        return 0;
-    }
-    struct Thing *deadtng;
-    deadtng = check_place_to_pickup_dead_body(creatng, stl_x, stl_y);
-    if (thing_is_invalid(deadtng))
-    {
-        dstack->task_type = DigTsk_None;
-        return -1;
-    }
-    if (imp_will_soon_be_working_at_excluding(creatng, stl_x, stl_y))
-    {
-        return 0;
-    }
-    struct Room * room;
-    room = find_nearest_room_of_role_for_thing_with_spare_capacity(creatng, creatng->owner, RoRoF_DeadStorage, NavRtF_Default, 1);
-    if (room_is_invalid(room))
-    {
-        update_cannot_find_room_of_role_wth_spare_capacity_event(creatng->owner, creatng, RoRoF_DeadStorage);
-        dstack->task_type = DigTsk_None;
-        return -1;
-    }
-    { // Search for enemies around pickup position
-        struct Thing *enmtng;
-        enmtng = get_creature_in_range_who_is_enemy_of_able_to_attack_and_not_specdigger(deadtng->mappos.x.val, deadtng->mappos.y.val, 10, creatng->owner);
-        if (!thing_is_invalid(enmtng)) {
-            // A place with enemies around is not good for picking up, wait
-            return 0;
-        }
-    }
-    if (!setup_person_move_to_position(creatng, stl_x, stl_y, NavRtF_Default))
-    {
-        // Do not delete the task - another digger might be able to reach it
-        return 0;
-    }
-    creatng->continue_state = CrSt_CreaturePicksUpCorpse;
-    struct CreatureControl *cctrl;
-    cctrl = creature_control_get_from_thing(creatng);
-    cctrl->pickup_object_id = deadtng->index;
-    return 1;
+    if (!player_has_room_of_role(thing->owner, RoRoF_DeadStorage)) return 0;
+    return worker_assign_stack_transport(thing,dstack);
 }
 
 long check_out_worker_pickup_spellbook(struct Thing *thing, struct DiggerStack *dstack)
 {
-    MapSubtlCoord stl_x;
-    MapSubtlCoord stl_y;
-    stl_x = stl_num_decode_x(dstack->stl_num);
-    stl_y = stl_num_decode_y(dstack->stl_num);
-    if (!player_has_room_of_role(thing->owner, RoRoF_PowersStorage)) {
-        return 0;
-    }
-    struct Thing *sectng;
-    sectng = check_place_to_pickup_spell(thing, stl_x, stl_y);
-    if (thing_is_invalid(sectng))
-    {
-        dstack->task_type = DigTsk_None;
-        return -1;
-    }
-    if (imp_will_soon_be_working_at_excluding(thing, stl_x, stl_y))
-    {
-        return 0;
-    }
-    struct Room *room;
-    room = find_nearest_room_of_role_for_thing_with_spare_item_capacity(thing, thing->owner, RoRoF_PowersStorage, NavRtF_Default);
-    if (room_is_invalid(room))
-    {
-        update_cannot_find_room_of_role_wth_spare_capacity_event(thing->owner, thing, RoRoF_PowersStorage);
-        dstack->task_type = DigTsk_None;
-        return -1;
-    }
-    if (!setup_person_move_to_position(thing, stl_x, stl_y, NavRtF_Default))
-    {
-        // Do not delete the task - another digger might be able to reach it
-        return 0;
-    }
-    // Do not create event about spellbook or special yet - wait until we pick it up
-    thing->continue_state = CrSt_CreaturePicksUpSpellObject;
-    struct CreatureControl *cctrl;
-    cctrl = creature_control_get_from_thing(thing);
-    cctrl->pickup_object_id = sectng->index;
-    return 1;
+    if (!player_has_room_of_role(thing->owner, RoRoF_PowersStorage)) return 0;
+    return worker_assign_stack_transport(thing,dstack);
 }
 
-long check_out_worker_pickup_crate_to_arm(struct Thing *creatng, struct DiggerStack *dstack)
+long check_out_worker_pickup_crate_to_arm(struct Thing *thing, struct DiggerStack *dstack)
 {
-    MapSubtlCoord stl_x;
-    MapSubtlCoord stl_y;
-    stl_x = stl_num_decode_x(dstack->stl_num);
-    stl_y = stl_num_decode_y(dstack->stl_num);
-    struct Thing *cratng;
-    struct Thing *armtng;
-    long n;
-    for (n=0; true; n++)
-    {
-        cratng = check_place_to_pickup_crate(creatng, stl_x, stl_y, TngFRPickF_AllowStoredInOwnedRoom, n);
-        if (thing_is_invalid(cratng)) {
-            armtng = INVALID_THING;
-            break;
-        }
-        // Allow only trap boxes on that subtile which have a corresponding trap to be armed
-        if (thing_is_trap_crate(cratng))
-        {
-            armtng = check_for_empty_trap_for_imp_not_being_armed(creatng, crate_thing_to_workshop_item_model(cratng));
-            if (!thing_is_invalid(armtng)) {
-                break;
-            }
-        }
-    }
-    // Either the crate or thing to arm is gone - remove the task
-    if (!thing_exists(cratng))
-    {
-        dstack->task_type = DigTsk_None;
-        return -1;
-    }
-    // The task is being covered by another creature
-    if (imp_will_soon_be_working_at_excluding(creatng, stl_x, stl_y))
-    {
-        return 0;
-    }
-    if (!setup_person_move_to_position(creatng, stl_x, stl_y, NavRtF_Default))
-    {
-        // Do not delete the task - another digger might be able to reach it
-        return 0;
-    }
-    creatng->continue_state = CrSt_CreaturePicksUpTrapObject;
-    struct CreatureControl *cctrl;
-    cctrl = creature_control_get_from_thing(creatng);
-    cctrl->pickup_object_id = cratng->index;
-    cctrl->arming_thing_id = armtng->index;
-    return 1;
+    return worker_assign_stack_transport(thing,dstack);
 }
 
 long check_out_worker_pickup_trap_for_workshop(struct Thing *thing, struct DiggerStack *dstack)
 {
-    MapSubtlCoord stl_x;
-    MapSubtlCoord stl_y;
-    long i;
-    stl_x = stl_num_decode_x(dstack->stl_num);
-    stl_y = stl_num_decode_y(dstack->stl_num);
-    if (!player_has_room_of_role(thing->owner, RoRoF_CratesStorage)) {
-        return 0;
-    }
-    struct Thing *sectng;
-    sectng = check_place_to_pickup_crate(thing, stl_x, stl_y, TngFRPickF_Default, 0);
-    if (thing_is_invalid(sectng))
-    {
-        dstack->task_type = DigTsk_None;
-        return -1;
-    }
-    if (imp_will_soon_be_working_at_excluding(thing, stl_x, stl_y))
-    {
-        return 0;
-    }
-    struct Room *room;
-    room = find_nearest_room_of_role_for_thing_with_spare_item_capacity(thing, thing->owner, RoRoF_CratesStorage, NavRtF_Default);
-    if (room_is_invalid(room))
-    {
-        update_cannot_find_room_of_role_wth_spare_capacity_event(thing->owner, thing, RoRoF_CratesStorage);
-        dstack->task_type = DigTsk_None;
-        return -1;
-    }
-    if (!setup_person_move_to_position(thing, stl_x, stl_y, NavRtF_Default))
-    {
-        // Do not delete the task - another digger might be able to reach it
-        return 0;
-    }
-    EventIndex evidx;
-    i = crate_thing_to_workshop_item_class(sectng);
-    if (i == TCls_Trap)
-    {
-      evidx = event_create_event_or_update_nearby_existing_event(
-          subtile_coord_center(stl_x), subtile_coord_center(stl_y),
-          EvKind_TrapCrateFound, thing->owner, sectng->index);
-        if (evidx > 0)
-        {
-
-            if ( (is_my_player_number(thing->owner)) && (!is_my_player_number(sectng->owner)) )
-            {
-                if (sectng->owner == game.neutral_player_num)
-                {
-                    output_message(SMsg_DiscoveredTrap, 0);
-                }
-            }
-        }
-    } else
-    if (i == TCls_Door)
-    {
-      evidx = event_create_event_or_update_nearby_existing_event(
-          subtile_coord_center(stl_x), subtile_coord_center(stl_y),
-          EvKind_DoorCrateFound, thing->owner, sectng->index);
-        if (evidx > 0)
-        {
-            if ( (is_my_player_number(thing->owner)) && (!is_my_player_number(sectng->owner)) )
-            {
-                if (sectng->owner == game.neutral_player_num)
-                {
-                    output_message(SMsg_DiscoveredDoor, 0);
-                }
-            }
-        }
-    } else
-    {
-        WARNLOG("Strange pickup (class %d) - no event",(int)i);
-    }
-    thing->continue_state = CrSt_CreaturePicksUpCrateForWorkshop;
-    struct CreatureControl *cctrl;
-    cctrl = creature_control_get_from_thing(thing);
-    cctrl->pickup_object_id = sectng->index;
-    return 1;
+    if (!player_has_room_of_role(thing->owner, RoRoF_CratesStorage)) return 0;
+    return worker_assign_stack_transport(thing,dstack);
 }
 
 long check_out_worker_dig_or_mine(struct Thing *thing, struct DiggerStack *dstack)
@@ -3369,11 +3518,8 @@ long check_out_worker_dig_or_mine(struct Thing *thing, struct DiggerStack *dstac
     }
     stl_x = 0; stl_y = 0;
     if (!check_place_to_dig_and_get_position(thing, dstack->stl_num, &stl_x, &stl_y))
-    {
-        dstack->task_type = DigTsk_None;
-        return -1;
-    }
-    if (!setup_person_move_to_position(thing, stl_x, stl_y, NavRtF_Default))
+        return 0; // A different worker or a newly opened side may be usable.
+    if (!setup_person_move_to_position(thing, stl_x, stl_y, NavRtF_Physical))
     {
         // Do not delete the task - another digger might be able to reach it
         return 0;
@@ -3397,39 +3543,20 @@ long check_out_worker_dig_or_mine(struct Thing *thing, struct DiggerStack *dstac
 
 long check_out_worker_pickup_gold_pile(struct Thing *thing, struct DiggerStack *dstack)
 {
-    struct CreatureModelConfig *crconf;
-    struct CreatureControl *cctrl;
-    cctrl = creature_control_get_from_thing(thing);
-    crconf = creature_stats_get_from_thing(thing);
-    if (crconf->gold_hold <= thing->creature.gold_carried)
+    struct CreatureControl *ctrl = creature_control_get_from_thing(thing);
+    if (worker_free_gold_capacity(thing) <= 0)
     {
-        if (get_gameturn() - cctrl->tasks_check_turn > 128)
+        if (get_gameturn() - ctrl->tasks_check_turn > 128)
         {
-          check_out_imp_has_money_for_treasure_room(thing);
-          cctrl->tasks_check_turn = get_gameturn();
+            long result = check_out_imp_has_money_for_treasure_room(thing);
+            ctrl->tasks_check_turn = get_gameturn();
+            return result;
         }
-        return 1;
-    }
-    MapSubtlCoord stl_x;
-    MapSubtlCoord stl_y;
-    stl_x = stl_num_decode_x(dstack->stl_num);
-    stl_y = stl_num_decode_y(dstack->stl_num);
-    if (!check_place_to_pickup_gold(thing, stl_x, stl_y))
-    {
-        dstack->task_type = DigTsk_None;
         return 0;
     }
-    if (imp_will_soon_be_working_at_excluding(thing, stl_x, stl_y))
-    {
-        return 0;
-    }
-    if (!setup_person_move_to_position(thing, stl_x, stl_y, NavRtF_Default))
-    {
-        // Do not delete the task - another digger might be able to reach it
-        return 0;
-    }
-    thing->continue_state = CrSt_ImpPicksUpGoldPile;
-    return 1;
+    struct Thing *gold = check_place_to_pickup_gold(thing,stl_num_decode_x(dstack->stl_num),stl_num_decode_y(dstack->stl_num));
+    if (thing_is_invalid(gold)) { dstack->task_type = DigTsk_None; return -1; }
+    return worker_assign_transport(thing,gold,INVALID_THING,DigTsk_PicksUpGoldPile,true) == 1;
 }
 
 TbBool check_out_imp_stack(struct Thing *creatng)
@@ -3508,6 +3635,10 @@ TbBool check_out_imp_stack(struct Thing *creatng)
             return true;
         } else if (ret < 0) {
             SYNCDBG(9,"Task type %d was impossible",(int)task_type);
+            if (task_type == DigTsk_SaveUnconscious || task_type == DigTsk_PickUpUnconscious ||
+                task_type == DigTsk_PickUpCorpse || task_type == DigTsk_PicksUpSpellBook ||
+                task_type == DigTsk_PicksUpCrateToArm || task_type == DigTsk_PicksUpCrateForWorkshop ||
+                task_type == DigTsk_PicksUpGoldPile || task_type == DigTsk_DigOrMine) continue;
             return false;
         }
         SYNCDBG(19,"No task");

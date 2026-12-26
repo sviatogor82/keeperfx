@@ -39,7 +39,7 @@ enum SlabBlockedFlags {
 enum NaviRouteFlagValues {
     NavRtF_Default   = 0x00,
     NavRtF_NoOwner   = 0x01,
-    NavRtF_Physical  = 0x02, // For route-length queries only.
+    NavRtF_Physical  = 0x02, // Require physical passability.
 };
 
 

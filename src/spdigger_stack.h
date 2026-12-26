@@ -105,6 +105,14 @@ int add_unclaimed_traps_to_imp_stack(struct Dungeon *dungeon, int max_tasks);
 int add_reinforce_to_imp_stack(struct Dungeon *dungeon, int max_tasks);
 int add_unsaved_unconscious_creature_to_imp_stack(struct Dungeon *dungeon, int max_tasks);
 
+struct Room;
+long worker_assign_transport(struct Thing *requester, struct Thing *target, struct Thing *trap,
+    SpDiggerTaskType task, TbBool choose_best);
+long worker_assign_crate_to_trap(struct Thing *requester, struct Thing *crate, TbBool choose_best);
+struct Room *worker_find_delivery_room(const struct Thing *worker, const struct Coord3d *from,
+    RoomRole role, const struct Thing *target, const struct Room *skip, struct Coord3d *pos, long *length);
+long worker_delivery_length(const struct Thing *worker, const struct Coord3d *from, const struct Thing *target,
+    const struct Thing *trap, SpDiggerTaskType task, struct Coord3d *pos);
 TbBool imp_will_soon_be_arming_trap(struct Thing *traptng);
 TbBool imp_will_soon_be_working_at_excluding(const struct Thing *creatng, MapSubtlCoord stl_x, MapSubtlCoord stl_y);
 TbBool imp_will_soon_be_getting_object(PlayerNumber plyr_idx, const struct Thing *objtng);
