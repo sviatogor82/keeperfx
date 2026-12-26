@@ -26,6 +26,7 @@
 #include "creature_control.h"
 #include "creature_instances.h"
 #include "creature_states.h"
+#include "creature_states_spdig.h"
 #include "creature_states_mood.h"
 #include "config_creature.h"
 #include "config_crtrstates.h"
@@ -692,6 +693,7 @@ short move_to_position(struct Thing *creatng)
 {
     TRACE_THING(creatng);
     struct CreatureControl* cctrl = creature_control_get_from_thing(creatng);
+    if (worker_recheck_delivery(creatng, false)) return CrStRet_Modified;
     long speed = get_creature_speed(creatng);
     SYNCDBG(18,"Starting to move %s index %d into (%d,%d)",thing_model_name(creatng),(int)creatng->index,(int)cctrl->moveto_pos.x.stl.num,(int)cctrl->moveto_pos.y.stl.num);
     // Try teleporting the creature
@@ -726,6 +728,7 @@ short move_to_position(struct Thing *creatng)
         }
         // If moving failed, do a reset
         if (move_result == -1) {
+            if (worker_recheck_delivery(creatng, true)) return CrStRet_Modified;
             CrtrStateId cntstat = creatng->continue_state;
             internal_set_thing_state(creatng, cntstat);
             set_start_state(creatng);

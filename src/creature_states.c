@@ -3585,6 +3585,7 @@ short move_backwards_to_position(struct Thing *creatng)
 {
     TRACE_THING(creatng);
     struct CreatureControl* cctrl = creature_control_get_from_thing(creatng);
+    if (worker_recheck_delivery(creatng, false)) return CrStRet_Modified;
     long speed = get_creature_speed(creatng);
     SYNCDBG(18,"Starting to move %s index %d into (%d,%d)",thing_model_name(creatng),(int)creatng->index,(int)cctrl->moveto_pos.x.stl.num,(int)cctrl->moveto_pos.y.stl.num);
     long move_result = creature_move_to(creatng, &cctrl->moveto_pos, speed, cctrl->move_flags, 1);
@@ -3596,6 +3597,7 @@ short move_backwards_to_position(struct Thing *creatng)
     }
     if (move_result == -1)
     {
+        if (worker_recheck_delivery(creatng, true)) return CrStRet_Modified;
         ERRORLOG("Bad place (%d,%d) to move %s backwards to.",
             (int)cctrl->moveto_pos.x.val,(int)cctrl->moveto_pos.y.val,thing_model_name(creatng));
         set_start_state(creatng);

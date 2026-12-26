@@ -2521,7 +2521,9 @@ void gui_area_player_creature_info(struct GuiButton *gbtn)
     if (player_exists(player) && !dungeon_invalid(dungeon))
     {
         unsigned long spr_idx = get_player_colored_icon_idx(player_has_heart(plyr_idx) ? GPS_plyrsym_symbol_player_red_std_a : GPS_plyrsym_symbol_player_red_dead, plyr_idx);
-        if (((count_creatures_for_attraction_limit(dungeon) < dungeon->max_creatures_attracted) && (!game.pool.is_empty))
+        const long occupied_portal_slots = count_creatures_for_attraction_limit(dungeon);
+        const long remaining_portal_slots = max(0, dungeon->max_creatures_attracted - occupied_portal_slots);
+        if (((remaining_portal_slots > 0) && (!game.pool.is_empty))
             || ((get_gameturn() % (2 * gui_blink_rate)) >= gui_blink_rate))
         {
             draw_gui_panel_sprite_left_player(gbtn->scr_pos_x, gbtn->scr_pos_y, ps_units_per_px, spr_idx, plyr_idx);
@@ -2533,7 +2535,7 @@ void gui_area_player_creature_info(struct GuiButton *gbtn)
         // Use the same placement for human and computer players.
         if (game.conf.rules[plyr_idx].game.display_portal_limit == true)
         {
-            snprintf(text, sizeof(text), "%u/%d", dungeon->num_active_creatrs, dungeon->max_creatures_attracted);
+            snprintf(text, sizeof(text), "%u/%ld", dungeon->num_active_creatrs, remaining_portal_slots);
         } else {
             snprintf(text, sizeof(text), "%u", dungeon->num_active_creatrs);
         }

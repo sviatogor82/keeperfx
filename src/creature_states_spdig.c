@@ -30,6 +30,7 @@
 #include "creature_instances.h"
 #include "creature_states_combt.h"
 #include "config_creature.h"
+#include "config_crtrstates.h"
 #include "config_rules.h"
 #include "config_terrain.h"
 #include "thing_stats.h"
@@ -47,6 +48,7 @@
 #include "room_util.h"
 #include "map_utils.h"
 #include "ariadne_wallhug.h"
+#include "ariadne.h"
 #include "spdigger_stack.h"
 #include "tasks_list.h"
 #include "power_hand.h"
@@ -1247,6 +1249,155 @@ TbBool creature_drop_thing_to_another_room(struct Thing *thing, struct Room *ski
         return false;
     }
     return setup_person_move_backwards_to_coord(thing, &pos, NavRtF_Physical);
+}
+
+// Keep delivery validation outside the saved creature structure. Only active
+// automatic deliveries are tracked. A new task or map revision invalidates
+// the previous check; room ownership and capacity are checked on every step.
+struct WorkerDeliveryWatch {
+    uint32_t revision;
+    GameTurn turn;
+    int32_t creation;
+    ThingIndex target;
+    CrtrStateId state;
+    MapSubtlCoord x, y;
+    TbBool valid;
+};
+static struct WorkerDeliveryWatch delivery_watch[THINGS_COUNT];
+
+static RoomRole delivery_watch_role(CrtrStateId state)
+{
+    switch (state) {
+    case CrSt_CreatureDropBodyInPrison: return RoRoF_Prison;
+    case CrSt_CreatureDropBodyInLair: return RoRoF_LairStorage;
+    case CrSt_CreatureDropsCorpseInGraveyard: return RoRoF_DeadStorage;
+    case CrSt_CreatureDropsSpellObjectInLibrary: return RoRoF_PowersStorage;
+    case CrSt_CreatureDropsCrateInWorkshop: return RoRoF_CratesStorage;
+    case CrSt_ImpDropsGold: return RoRoF_GoldStorage;
+    default: return 0;
+    }
+}
+
+static TbBool delivery_room_still_usable(const struct Thing *worker, const struct Thing *target,
+    RoomRole role, struct Coord3d *pos)
+{
+    struct Room *room = get_room_at_pos(pos);
+    if (!room_exists(room) || room->owner != worker->owner || !room_role_matches(room->kind, role))
+        return false;
+    if (role == RoRoF_LairStorage) {
+        struct Room *lair = get_creature_lair_room(target);
+        if (!room_is_invalid(lair)) {
+            const struct CreatureControl *ctrl = creature_control_get_from_thing(target);
+            const struct Thing *totem = thing_get(ctrl->lairtng_idx);
+            return room == lair && thing_exists(totem) &&
+                totem->mappos.x.stl.num == pos->x.stl.num && totem->mappos.y.stl.num == pos->y.stl.num;
+        }
+        return game.conf.rules[worker->owner].workers.drag_to_lair == 2 &&
+            room_has_enough_free_capacity_for_creature_job(room, target, Job_TAKE_SLEEP);
+    }
+    if (role == RoRoF_PowersStorage || role == RoRoF_CratesStorage)
+        return room->capacity_used_for_storage < room->total_capacity && room->used_capacity < room->total_capacity;
+    return room->used_capacity < room->total_capacity;
+}
+
+// True means this tick's movement has been handled (redirected or cancelled).
+// Called before movement, and again if the actual route follower fails. No
+// cleanup is performed during a successful redirect: the same worker keeps
+// the same carried object and the continuation state / reservation.
+TbBool worker_recheck_delivery(struct Thing *worker, TbBool movement_failed)
+{
+    CrtrStateId state = worker->continue_state;
+    RoomRole role = delivery_watch_role(state);
+    TbBool arming = state == CrSt_CreatureArmsTrap;
+    if ((!role && !arming) || !thing_is_creature_digger(worker) ||
+        is_thing_directly_controlled(worker) || worker->index >= THINGS_COUNT)
+        return false;
+    struct CreatureControl *ctrl = creature_control_get_from_thing(worker);
+    if (creature_control_invalid(ctrl)) return false;
+    TbBool gold = state == CrSt_ImpDropsGold;
+    // Only the matching automatic movement state is eligible; do not touch
+    // unrelated movement, possession, or ordinary creature jobs.
+    if (worker->active_state != (gold ? CrSt_MoveToPosition : CrSt_MoveBackwardsToPosition)) return false;
+    struct Thing *target = gold ? NULL : thing_get(ctrl->dragtng_idx);
+    struct Thing *trap = arming ? thing_get(ctrl->arming_thing_id) : NULL;
+    struct WorkerDeliveryWatch *watch = &delivery_watch[worker->index];
+    GameTurn now = get_gameturn();
+    uint32_t revision = ariadne_route_query_revision();
+    TbBool payload_valid = gold ? worker->creature.gold_carried > 0 : thing_exists(target);
+    if (payload_valid && (state == CrSt_CreatureDropBodyInPrison || state == CrSt_CreatureDropBodyInLair))
+        payload_valid = creature_is_being_unconscious(target);
+    if (!payload_valid) {
+        // Missing object: don't invoke the old drag cleanup on a recycled or
+        // nonexistent thing slot. For a live payload use normal cleanup.
+        if (!gold && !thing_exists(target)) ctrl->dragtng_idx = 0;
+        goto abandon;
+    }
+    struct Coord3d *dest = &ctrl->moveto_pos;
+    TbBool usable = arming ? (thing_exists(trap) && trap->class_id == TCls_Trap &&
+        trap->owner == worker->owner && trap->trap.num_shots == 0 &&
+        crate_thing_to_workshop_item_model(target) == trap->model &&
+        trap->mappos.x.stl.num == dest->x.stl.num && trap->mappos.y.stl.num == dest->y.stl.num)
+        : delivery_room_still_usable(worker, target, role, dest);
+    ThingIndex payload_id = gold ? 0 : target->index;
+    TbBool same = watch->valid && watch->creation == worker->creation_turn &&
+        watch->target == payload_id && watch->state == state &&
+        watch->x == dest->x.stl.num && watch->y == dest->y.stl.num &&
+        now >= watch->turn && now - watch->turn <= 1 && watch->revision == revision;
+    if (usable && !movement_failed) {
+        if (same) { watch->turn = now; return false; }
+        // Rebuild the remaining route to the current destination only on
+        // invalidation / first observation (including a loaded save).
+        if (!thing_in_wall_at(worker, dest) &&
+            creature_can_navigate_to_with_storage(worker, dest, NavRtF_Physical)) {
+            ctrl->move_flags = NavRtF_Physical;
+            *watch = (struct WorkerDeliveryWatch){revision, now, worker->creation_turn,
+                payload_id, state, dest->x.stl.num, dest->y.stl.num, true};
+            return false;
+        }
+    }
+    // Either the destination no longer exists/is suitable, or the route has
+    // failed. Try all eligible rooms, including a different point in the
+    // same room. Rescue to an existing personal lair and arming a particular
+    // trap retain their original fixed-target semantics.
+    struct Coord3d next;
+    TbBool found;
+    if (arming && (!thing_exists(trap) || trap->class_id != TCls_Trap ||
+        crate_thing_to_workshop_item_model(target) != trap->model)) {
+        found = false;
+    } else if (arming || role == RoRoF_LairStorage) {
+        found = worker_delivery_length(worker, &worker->mappos, target, trap,
+            arming ? DigTsk_PicksUpCrateToArm : DigTsk_SaveUnconscious, &next) >= 0;
+    } else {
+        struct Room *room = worker_find_delivery_room(worker, &worker->mappos, role, target, NULL, &next, NULL);
+        found = !room_is_invalid(room);
+    }
+    if (found) {
+        TbBool moved = gold ? setup_person_move_to_coord(worker, &next, NavRtF_Physical) :
+            setup_person_move_backwards_to_coord(worker, &next, NavRtF_Physical);
+        if (moved) {
+            worker->continue_state = state;
+            *watch = (struct WorkerDeliveryWatch){revision, now, worker->creation_turn,
+                payload_id, state, ctrl->moveto_pos.x.stl.num, ctrl->moveto_pos.y.stl.num, true};
+            creature_set_speed(worker, 0);
+            ctrl->moveaccel.x.val = ctrl->moveaccel.y.val = 0;
+            ctrl->creature_state_flags &= ~TF2_CreatureIsMoving;
+            return true;
+        }
+    }
+    if (role && role != RoRoF_LairStorage)
+        update_cannot_find_room_of_role_wth_spare_capacity_event(worker->owner, worker, role);
+    if (movement_failed)
+        WARNLOG("Worker %d could not recover failed delivery route for %s", (int)worker->index, creature_state_code_name(state));
+    SYNCDBG(8,"Worker %d cannot continue delivery for state %s",(int)worker->index,creature_state_code_name(state));
+ abandon:
+    watch->valid = false;
+    creature_set_speed(worker, 0);
+    ctrl->moveaccel.x.val = ctrl->moveaccel.y.val = 0;
+    ctrl->creature_state_flags &= ~TF2_CreatureIsMoving;
+    // State cleanup drops a dragged body/object, but preserves carried gold.
+    // Keep the continuation intact until cleanup has run.
+    set_start_state(worker);
+    return true;
 }
 
 TbBool set_creature_being_dragged_by(struct Thing *dragtng, struct Thing *thing)
