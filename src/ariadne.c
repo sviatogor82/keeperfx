@@ -67,6 +67,31 @@ static const struct Thing *physical_route_creature;
 static uint32_t route_query_revision;
 uint32_t ariadne_route_query_revision(void) { return route_query_revision; }
 
+// A bounded, shared cache of successful directional triangle searches. The
+// exact endpoint coordinates are still used by route_to_path and its funnel.
+// This state is derived from the navigation map, never serialized.
+#define ROUTE_CACHE_SETS 1024u
+#define ROUTE_CACHE_WAYS 4u
+#define ROUTE_CACHE_TRIANGLES 128u
+struct RouteSearchKey {
+    uint32_t revision, from, to, sx, sy, mode, allies;
+};
+struct RouteSearchEntry {
+    struct RouteSearchKey key;
+    int32_t cost;
+    uint16_t count; // Zero means unused; otherwise length + 1.
+    int32_t triangles[ROUTE_CACHE_TRIANGLES];
+};
+static struct RouteSearchEntry route_search_cache[ROUTE_CACHE_SETS][ROUTE_CACHE_WAYS];
+static uint8_t route_search_next[ROUTE_CACHE_SETS];
+
+static void clear_route_search_cache(void)
+{
+    memset(route_search_cache, 0, sizeof(route_search_cache));
+    memset(route_search_next, 0, sizeof(route_search_next));
+}
+
+
 static struct WayPoints wayPoints;
 static uint32_t *EdgeFit;
 static struct Pathway ap_GPathway;
@@ -365,6 +390,7 @@ static long navigation_rule_for_triangles(long from, long to)
 long init_navigation(void)
 {
     route_query_revision++;
+    clear_route_search_cache();
     IanMap = (NavColour *)&game.navigation_map;
     init_navigation_map();
     triangulate_map(IanMap);
@@ -375,7 +401,7 @@ long init_navigation(void)
 
 long update_navigation_triangulation(long start_x, long start_y, long end_x, long end_y)
 {
-    route_query_revision++;
+    if (++route_query_revision == 0) clear_route_search_cache();
     long sx;
     long sy;
     long ex;
@@ -1829,6 +1855,103 @@ long triangle_route_do_bak(long ttriA, long ttriB, int32_t *route, int32_t *rout
     return i;
 }
 
+// Only the directional graph search is shared. cost_to_start() uses the
+// starting *subtile* (not the fractional position), and the rest of the
+// search uses triangle IDs, edge clearance, terrain, and ownership rules.
+// Backward search uses the swapped starting point, so different creatures in
+// the same source triangle can share it when moving to the same target.
+typedef long (*TriangleSearch)(long, long, int32_t *, int32_t *);
+
+static unsigned int route_search_bucket(const struct RouteSearchKey *k)
+{
+    uint32_t h = 2166136261u;
+    const uint32_t parts[] = {k->from, k->to, k->sx, k->sy, k->mode, k->allies};
+    for (unsigned int i = 0; i < sizeof(parts)/sizeof(parts[0]); i++)
+        h = (h ^ parts[i]) * 16777619u;
+    h ^= h >> 16;
+    return h & (ROUTE_CACHE_SETS - 1);
+}
+
+static TbBool route_search_key_equal(const struct RouteSearchKey *a, const struct RouteSearchKey *b)
+{
+    return a->revision == b->revision && a->from == b->from && a->to == b->to &&
+        a->sx == b->sx && a->sy == b->sy && a->mode == b->mode && a->allies == b->allies;
+}
+
+static TbBool route_search_doors_still_open(const struct RouteSearchEntry *entry, TbBool backward)
+{
+    // Strict searches also use live door rules. Recheck every entered door,
+    // including the final one; do not confuse a combat route with a walkable one.
+    if (physical_route_creature == NULL) return true;
+    for (unsigned int i = 1; i < entry->count; i++)
+    {
+        long tri = entry->triangles[backward ? i-1 : i];
+        if (!physical_triangle_door_allowed(tri)) return false;
+    }
+    return true;
+}
+
+static long cached_triangle_search(long from, long to, int32_t *route, int32_t *cost,
+    int radius, TbBool backward, TriangleSearch search)
+{
+    if (radius < CreatureRadius_Small || radius > CreatureRadius_Large ||
+        nav_rulesA2B != navigation_rule_normal || from == to)
+        return search(from, to, route, cost);
+    uint32_t allies = 0;
+    if (physical_route_creature != NULL)
+    {
+        for (PlayerNumber i = 0; i < PLAYERS_COUNT; i++)
+            if (players_are_mutual_allies(i, physical_route_creature->owner))
+                allies |= 1u << i;
+    }
+    struct RouteSearchKey key = {route_query_revision, (uint32_t)from, (uint32_t)to,
+        (uint32_t)(tree_Ax8 >> 8), (uint32_t)(tree_Ay8 >> 8),
+        (uint32_t)(owner_player_navigating + 1) | ((uint32_t)radius << 8) |
+        ((uint32_t)(nav_thing_can_travel_over_lava != 0) << 12) |
+        ((uint32_t)(physical_route_creature != NULL) << 13) | ((uint32_t)(backward != 0) << 14), allies};
+    unsigned int bucket = route_search_bucket(&key);
+    struct RouteSearchEntry *set = route_search_cache[bucket];
+    struct RouteSearchEntry *replace = NULL;
+    for (unsigned int i = 0; i < ROUTE_CACHE_WAYS; i++)
+    {
+        struct RouteSearchEntry *entry = &set[i];
+        if (entry->count == 0 || entry->key.revision != key.revision)
+        {
+            if (replace == NULL) replace = entry;
+            continue;
+        }
+        if (route_search_key_equal(&entry->key, &key))
+        {
+            if (route_search_doors_still_open(entry, backward))
+            {
+                memcpy(route, entry->triangles, entry->count * sizeof(route[0]));
+                *cost = entry->cost;
+                return (long)entry->count - 1;
+            }
+            // Live door state rejected this cached path; search again.
+            entry->count = 0;
+            replace = entry;
+            break;
+        }
+    }
+    long length = search(from, to, route, cost);
+    // Do not cache failures or truncate long paths. Preserve existing fallback
+    // and diagnostics even if the bounded cache cannot hold a route.
+    if (length >= 0 && length < ROUTE_CACHE_TRIANGLES)
+    {
+        if (replace == NULL)
+        {
+            replace = &set[route_search_next[bucket]];
+            route_search_next[bucket] = (route_search_next[bucket] + 1) % ROUTE_CACHE_WAYS;
+        }
+        replace->key = key;
+        replace->cost = *cost;
+        replace->count = (uint16_t)(length + 1);
+        memcpy(replace->triangles, route, replace->count * sizeof(route[0]));
+    }
+    return length;
+}
+
 /**
  * Prepares a tree route for reaching ttriB from ttriA.
  * @param ttriA Beginning region triangle.
@@ -1836,7 +1959,7 @@ long triangle_route_do_bak(long ttriA, long ttriB, int32_t *route, int32_t *rout
  * @param routecost Pointer where the tree route cost is returned.
  * @return
  */
-long ma_triangle_route(long ttriA, long ttriB, int32_t *routecost)
+static long ma_triangle_route_impl(long ttriA, long ttriB, int32_t *routecost, int cache_radius)
 {
     long forward_route_length;
     long backward_route_length;
@@ -1851,7 +1974,8 @@ long ma_triangle_route(long ttriA, long ttriB, int32_t *routecost)
     // Forward route
     NAVIDBG(19,"Making forward route");
     rcost_fwd = 0;
-    forward_route_length = triangle_route_do_fwd(ttriA, ttriB, route_fwd, &rcost_fwd);
+    forward_route_length = cached_triangle_search(ttriA, ttriB, route_fwd, &rcost_fwd,
+        cache_radius, false, triangle_route_do_fwd);
     if (forward_route_length == -1)
     {
         NAVIDBG(19,"No forward route");
@@ -1867,7 +1991,8 @@ long ma_triangle_route(long ttriA, long ttriB, int32_t *routecost)
     // Backward route
     NAVIDBG(19,"Making backward route");
     rcost_bak = 0;
-    backward_route_length = triangle_route_do_bak(ttriB, ttriA, route_bak, &rcost_bak);
+    backward_route_length = cached_triangle_search(ttriB, ttriA, route_bak, &rcost_bak,
+        cache_radius, true, triangle_route_do_bak);
     if (backward_route_length == -1)
     {
         NAVIDBG(19,"No backward route");
@@ -1899,6 +2024,12 @@ long ma_triangle_route(long ttriA, long ttriB, int32_t *routecost)
         *routecost = rcost_bak;
         return backward_route_length;
     }
+}
+
+long ma_triangle_route(long ttriA, long ttriB, int32_t *routecost)
+{
+    // Legacy gate routing has a different initialization path. Leave it unchanged.
+    return ma_triangle_route_impl(ttriA, ttriB, routecost, -1);
 }
 
 void edgelen_init(void)
@@ -3402,7 +3533,7 @@ void path_init8_wide_f(struct Path *path, long start_x, long start_y, long end_x
     tree_altB = get_triangle_tree_alt(tree_triB);
     if (subroute == -2)
     {
-        tree_routelen = ma_triangle_route(tree_triA, tree_triB, &tree_routecost);
+        tree_routelen = ma_triangle_route_impl(tree_triA, tree_triB, &tree_routecost, nav_size + 1);
         NAVIDBG(19,"%s: route=%ld", func_name, tree_routelen);
         if (tree_routelen != -1)
         {
