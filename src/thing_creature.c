@@ -6521,16 +6521,27 @@ long update_creature_levels(struct Thing *thing)
     return -1;
 }
 
+// Preserve the normal visual trailing offset, except where it would put
+// a living unconscious payload onto a door. Anchor to the actual carrier
+// position instead; this does not change its route or open any door.
+static struct Coord3d dragged_payload_position(const struct Thing *carrier, const struct Thing *payload)
+{
+    struct Coord3d pos = carrier->mappos;
+    pos.x.val -= 2 * carrier->velocity.x.val;
+    pos.y.val -= 2 * carrier->velocity.y.val;
+    if (payload->class_id == TCls_Creature && creature_is_being_unconscious(payload) &&
+        subtile_is_door(pos.x.stl.num, pos.y.stl.num))
+        pos = carrier->mappos;
+    return pos;
+}
+
 TngUpdateRet update_creature(struct Thing *thing)
 {
     SYNCDBG(19,"Starting for %s index %d",thing_model_name(thing),(int)thing->index);
     TRACE_THING(thing);
-    if ((thing->active_state == CrSt_CreatureUnconscious) && subtile_is_door(thing->mappos.x.stl.num, thing->mappos.y.stl.num))
-    {
-        SYNCDBG(8,"Killing unconscious %s index %d on door block.",thing_model_name(thing),(int)thing->index);
-        kill_creature(thing, INVALID_THING, -1, CrDed_NoEffects|CrDed_NoUnconscious);
-        return TUFRet_Deleted;
-    }
+    // A door tile is not a cause of death. A carried unconscious creature
+    // can overlap a door during pickup, movement or cancellation. Ordinary
+    // collision/repositioning in move_creature handles solid terrain.
     if (thing->health < 0)
     {
         kill_creature(thing, INVALID_THING, -1, CrDed_Default);
@@ -6683,11 +6694,7 @@ TngUpdateRet update_creature(struct Thing *thing)
         struct Thing* tngp = thing_get(cctrl->dragtng_idx);
         if (flag_is_set(tngp->state_flags, TF1_IsDragged1))
         {
-            struct Coord3d* tngpos = &thing->mappos;
-            struct Coord3d pvpos;
-            pvpos.x.val = tngpos->x.val - (2 * thing->velocity.x.val);
-            pvpos.y.val = tngpos->y.val - (2 * thing->velocity.y.val);
-            pvpos.z.val = tngpos->z.val;
+            struct Coord3d pvpos = dragged_payload_position(thing, tngp);
 
             move_thing_in_map(tngp, &pvpos);
             tngp->move_angle_xy = thing->move_angle_xy; //corpse gets rotated along with creature
