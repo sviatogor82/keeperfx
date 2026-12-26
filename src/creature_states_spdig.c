@@ -1702,6 +1702,28 @@ short creature_picks_up_trap_object(struct Thing *thing)
     return 1;
 }
 
+// Several workers may have selected the same free cell before any of them
+// arrived. Recheck the actual drop cell immediately before committing it.
+// A different point in the SAME room is allowed; do not skip that room.
+static TbBool worker_redirect_occupied_storage(struct Thing *worker, struct Thing *target,
+    const struct Room *room, RoomRole role, CrtrStateId state)
+{
+    if (!thing_is_creature_digger(worker) ||
+        worker_storage_cell_free(room, worker->mappos.x.stl.num, worker->mappos.y.stl.num))
+        return false;
+    struct Coord3d pos;
+    struct Room *next = worker_find_delivery_room(worker, &worker->mappos, role, target, NULL, &pos, NULL);
+    if (!room_is_invalid(next) && setup_person_move_backwards_to_coord(worker, &pos, NavRtF_Physical))
+    {
+        worker->continue_state = state;
+        return true;
+    }
+    // No suitable free cell: use normal task cleanup, not a successful deposit.
+    update_cannot_find_room_of_role_wth_spare_capacity_event(worker->owner, worker, role);
+    set_start_state(worker);
+    return true;
+}
+
 short creature_drops_corpse_in_graveyard(struct Thing *creatng)
 {
     TRACE_THING(creatng);
@@ -1739,6 +1761,8 @@ short creature_drops_corpse_in_graveyard(struct Thing *creatng)
         set_start_state(creatng);
         return 0;
     }
+    if (worker_redirect_occupied_storage(creatng, deadtng, room, RoRoF_DeadStorage,
+        CrSt_CreatureDropsCorpseInGraveyard)) return 1;
     // Do the dropping
     creature_drop_dragged_object(creatng, deadtng);
     deadtng->owner = creatng->owner;
@@ -1789,6 +1813,8 @@ short creature_drops_crate_in_workshop(struct Thing *thing)
         set_start_state(thing);
         return 0;
     }
+    if (worker_redirect_occupied_storage(thing, cratetng, room, RoRoF_CratesStorage,
+        CrSt_CreatureDropsCrateInWorkshop)) return 1;
     creature_drop_dragged_object(thing, cratetng);
     cratetng->owner = game.neutral_player_num;
     if (thing_is_workshop_crate(cratetng))
@@ -1854,6 +1880,8 @@ short creature_drops_spell_object_in_library(struct Thing *creatng)
         set_start_state(creatng);
         return 0;
     }
+    if (worker_redirect_occupied_storage(creatng, spelltng, room, RoRoF_PowersStorage,
+        CrSt_CreatureDropsSpellObjectInLibrary)) return 1;
     // Do the dropping
     creature_drop_dragged_object(creatng, spelltng);
     spelltng->owner = game.neutral_player_num;

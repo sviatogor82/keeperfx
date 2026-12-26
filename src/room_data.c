@@ -1979,6 +1979,33 @@ static TbBool room_route_slab_matches_area(MapSlabCoord sx, MapSlabCoord sy, uns
              (room_area == RoArC_CENTER && !slab_is_area_inner_fill(sx, sy)));
 }
 
+// A carried object is not a stored object. In particular, do not reject
+// the worker's own payload when checking the final cell before unloading.
+TbBool worker_storage_cell_free(const struct Room *room, MapSubtlCoord x, MapSubtlCoord y)
+{
+    const struct RoomConfigStats *roomst = get_room_kind_stats(room->kind);
+    if (roomst->storage_height >= 0 && get_floor_filled_subtiles_at(x, y) != roomst->storage_height)
+        return false;
+    TbBool graveyard = room_role_matches(room->kind, RoRoF_DeadStorage);
+    struct Map *mapblk = get_map_block_at(x, y);
+    long idx = get_mapwho_thing_index(mapblk);
+    for (unsigned long n = 0; idx != 0; n++)
+    {
+        if (n >= THINGS_COUNT) {
+            ERRORLOG("Infinite loop detected when sweeping things list");
+            break_mapwho_infinite_chain(mapblk);
+            return false;
+        }
+        const struct Thing *obj = thing_get(idx);
+        if (thing_is_invalid(obj)) { ERRORLOG("Jump to invalid thing detected"); return false; }
+        idx = obj->next_on_mapblk;
+        if ((obj->class_id == TCls_Object || (graveyard && thing_is_dead_creature(obj))) &&
+            !thing_is_dragged_or_pulled(obj))
+            return false;
+    }
+    return true;
+}
+
 static TbBool room_route_point_valid(const struct Thing *thing, struct Coord3d *p, long radius, const struct Room *room, unsigned char point_kind)
 {
     MapSubtlCoord x = p->x.stl.num, y = p->y.stl.num;
@@ -1998,10 +2025,7 @@ static TbBool room_route_point_valid(const struct Thing *thing, struct Coord3d *
     }
     else if (point_kind == WorkerRoomPoint_Storage)
     {
-        const struct RoomConfigStats *roomst = get_room_kind_stats(room->kind);
-        if ((roomst->storage_height >= 0 && get_floor_filled_subtiles_at(x, y) != roomst->storage_height) ||
-            !thing_is_invalid(find_base_thing_on_mapwho(TCls_Object, 0, x, y)))
-            return false;
+        if (!worker_storage_cell_free(room, x, y)) return false;
     }
     else if (point_kind == WorkerRoomPoint_Lair &&
         !thing_is_invalid(find_creature_lair_totem_at_subtile(x, y, 0)))
@@ -2152,6 +2176,41 @@ long find_worker_delivery_position(const struct Thing *thing, const struct Room 
 {
     return room_route_query(thing, room, src, NavRtF_Physical, RoArC_ANY,
         max_distance, pos, false, point_kind);
+}
+
+// Choose a random reachable drop point only AFTER ranking rooms. The caller
+// retains the already-verified representative on failure, so this bounded
+// extra search cannot make a reachable room disappear from the task planner.
+long find_random_worker_delivery_position(const struct Thing *thing, const struct Room *room,
+    const struct Coord3d *src, unsigned char point_kind, struct Coord3d *pos)
+{
+    if (room_is_invalid(room) || room->slabs_count == 0) return -1;
+    unsigned long slab = room->slabs_list;
+    unsigned long start = THING_RANDOM(thing, room->slabs_count);
+    for (unsigned long i = 0; i < start && slab != 0; i++)
+        slab = get_next_slab_number_in_room(slab);
+    if (slab == 0) { ERRORLOG("Invalid slab list for worker delivery"); return -1; }
+    long radius = subtile_coord(thing_nav_block_sizexy(thing), 0) / 2;
+    unsigned int route_probes = 0;
+    for (unsigned long visited = 0; visited < room->slabs_count; visited++)
+    {
+        MapSlabCoord sx = slb_num_decode_x(slab), sy = slb_num_decode_y(slab);
+        int first = THING_RANDOM(thing, 9);
+        for (int i = 0; i < 9; i++)
+        {
+            int sub = (first + i) % 9;
+            struct Coord3d p;
+            p.x.val = subtile_coord_center(slab_subtile(sx, sub % 3));
+            p.y.val = subtile_coord_center(slab_subtile(sy, sub / 3));
+            if (!room_route_point_valid(thing, &p, radius, room, point_kind)) continue;
+            long length = creature_route_length(thing, src, &p, NavRtF_Physical);
+            if (length >= 0) { *pos = p; return length; }
+            if (++route_probes >= 8) return -1;
+        }
+        slab = get_next_slab_number_in_room(slab);
+        if (slab == 0) slab = room->slabs_list;
+    }
+    return -1;
 }
 
 static TbBool room_has_reachable_position(const struct Thing *thing, struct Room *room, unsigned char nav_flags)

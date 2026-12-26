@@ -181,6 +181,9 @@ enum WorkerRoomPointKind {
 };
 long find_worker_delivery_position(const struct Thing *thing, const struct Room *room,
     const struct Coord3d *src, unsigned char point_kind, long max_distance, struct Coord3d *pos);
+TbBool worker_storage_cell_free(const struct Room *room, MapSubtlCoord x, MapSubtlCoord y);
+long find_random_worker_delivery_position(const struct Thing *thing, const struct Room *room,
+    const struct Coord3d *src, unsigned char point_kind, struct Coord3d *pos);
 struct Room *find_nearest_room_for_creature_job_area(struct Thing *thing, PlayerNumber owner,
     RoomRole rrole, long spare, unsigned char room_area);
 TbBool find_first_valid_position_for_thing_anywhere_in_room(const struct Thing *thing, struct Room *room, struct Coord3d *pos);

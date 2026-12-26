@@ -484,6 +484,15 @@ struct Room *worker_find_delivery_room(const struct Thing *worker, const struct 
             if (d >= 0 && d < best) { best = d; best_room = room; if (pos != NULL) *pos = candidate; }
         }
     }
+    // Only the real delivery (not the repeated task scoring) needs a
+    // randomized placement. Gold and personal/new lairs retain their rules.
+    if (pos != NULL && !room_is_invalid(best_room) &&
+        (point_kind == WorkerRoomPoint_Storage || role == RoRoF_Prison))
+    {
+        struct Coord3d placement;
+        long d = find_random_worker_delivery_position(worker, best_room, from, point_kind, &placement);
+        if (d >= 0) { *pos = placement; best = d; }
+    }
     if (length != NULL) *length = room_is_invalid(best_room) ? -1 : best;
     return best_room;
 }
@@ -2228,10 +2237,14 @@ int add_unclaimed_unconscious_bodies_to_imp_stack(struct Dungeon *dungeon, int m
                 }
                 SubtlCodedCoords stl_num;
                 stl_num = get_subtile_number(thing->mappos.x.stl.num,thing->mappos.y.stl.num);
-                if (!add_to_dungeon_imp_stack_using_pos(stl_num, DigTsk_PickUpUnconscious, dungeon)) {
-                    break;
+                // All unconscious enemies on one subtile share a search entry,
+                // not an object reservation. The dispatcher walks every body.
+                if (find_in_dungeon_imp_stack_using_pos(stl_num, DigTsk_PickUpUnconscious, dungeon) < 0)
+                {
+                    if (!add_to_dungeon_imp_stack_using_pos(stl_num, DigTsk_PickUpUnconscious, dungeon))
+                        break;
+                    remain_num--;
                 }
-                remain_num--;
             }
         }
         // Per-thing code ends
@@ -2311,11 +2324,12 @@ int add_unsaved_unconscious_creature_to_imp_stack(struct Dungeon *dungeon, int m
                 }
             SubtlCodedCoords stl_num;
             stl_num = get_subtile_number(thing->mappos.x.stl.num,thing->mappos.y.stl.num);
-                if (!add_to_dungeon_imp_stack_using_pos(stl_num, DigTsk_SaveUnconscious, dungeon))
+                if (find_in_dungeon_imp_stack_using_pos(stl_num, DigTsk_SaveUnconscious, dungeon) < 0)
                 {
-                    break;
+                    if (!add_to_dungeon_imp_stack_using_pos(stl_num, DigTsk_SaveUnconscious, dungeon))
+                        break;
+                    remain_num--;
                 }
-                remain_num--;
             }
         }
         // Per-thing code ends
@@ -3419,7 +3433,9 @@ static long worker_assign_stack_transport(struct Thing *worker, struct DiggerSta
         case DigTsk_PickUpUnconscious:
         case DigTsk_SaveUnconscious:
             eligible = thing_is_creature(target) && target->active_state == CrSt_CreatureUnconscious &&
-                ((target->owner == worker->owner) == (task->task_type == DigTsk_SaveUnconscious));
+                thing_revealed(target, worker->owner) &&
+                (task->task_type == DigTsk_SaveUnconscious ? target->owner == worker->owner :
+                    players_are_enemies(worker->owner, target->owner));
             break;
         case DigTsk_PickUpCorpse:
             eligible = corpse_ready_for_collection(target);
@@ -3454,6 +3470,11 @@ static long worker_assign_stack_transport(struct Thing *worker, struct DiggerSta
             if (event > 0 && is_my_player_number(worker->owner) && target->owner == game.neutral_player_num)
                 output_message(trap ? SMsg_DiscoveredTrap : SMsg_DiscoveredDoor,0);
         }
+        // An assignment to another idle worker does not consume this
+        // requester's opportunity to collect the next body on this subtile.
+        // Claims are inserted by worker_assign_transport immediately, by ID.
+        if (result == 2 && (task->task_type == DigTsk_PickUpUnconscious ||
+            task->task_type == DigTsk_SaveUnconscious)) continue;
         return result == 1;
     }
     if (!found && task->task_type != DigTsk_PicksUpCrateToArm) { task->task_type = DigTsk_None; return -1; }
