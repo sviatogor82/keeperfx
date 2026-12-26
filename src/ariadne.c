@@ -19,6 +19,7 @@
 /******************************************************************************/
 #include "pre_inc.h"
 #include "ariadne.h"
+#include <SDL2/SDL.h>
 
 #include "globals.h"
 #include "bflib_basics.h"
@@ -70,7 +71,7 @@ uint32_t ariadne_route_query_revision(void) { return route_query_revision; }
 // A bounded, shared cache of successful directional triangle searches. The
 // exact endpoint coordinates are still used by route_to_path and its funnel.
 // This state is derived from the navigation map, never serialized.
-#define ROUTE_CACHE_SETS 1024u
+#define ROUTE_CACHE_SETS 8192u
 #define ROUTE_CACHE_WAYS 4u
 #define ROUTE_CACHE_TRIANGLES 128u
 struct RouteSearchKey {
@@ -84,6 +85,48 @@ struct RouteSearchEntry {
 };
 static struct RouteSearchEntry route_search_cache[ROUTE_CACHE_SETS][ROUTE_CACHE_WAYS];
 static uint8_t route_search_next[ROUTE_CACHE_SETS];
+
+// Interval counters are diagnostic only. Sample one in 64 underlying eligible
+// searches (misses), with the SDL monotonic high-resolution timer. Never time
+// hits or bypasses; never use wall-clock time in a gameplay decision.
+#define ROUTE_CACHE_REPORT_TURNS 1200u
+#define ROUTE_CACHE_TIMING_SAMPLE 64u
+static struct RouteCacheStats {
+    uint64_t hits, misses, bypasses, stores, evictions, stale_reuses;
+    uint64_t door_rejects, failures, long_routes, revisions;
+    uint64_t timed_searches, search_counter_ticks;
+} route_cache_stats;
+static GameTurn route_cache_report_turn;
+static TbBool route_cache_report_started;
+
+static void route_cache_report_if_due(void)
+{
+    GameTurn now = get_gameturn();
+    if (!route_cache_report_started || now < route_cache_report_turn)
+    {
+        route_cache_report_turn = now;
+        route_cache_report_started = true;
+        return;
+    }
+    if (now - route_cache_report_turn < ROUTE_CACHE_REPORT_TURNS)
+        return;
+    uint64_t eligible = route_cache_stats.hits + route_cache_stats.misses;
+    uint64_t hit_permille = eligible ? route_cache_stats.hits * 1000 / eligible : 0;
+    uint64_t frequency = SDL_GetPerformanceFrequency();
+    double sample_ms = frequency ? (double)route_cache_stats.search_counter_ticks * 1000.0 / frequency : 0.0;
+    LbJustLog("NavigationCache: turns=%" PRIu32 "..%" PRIu32 " entries=%u hits=%" PRIu64
+        " misses=%" PRIu64 " hit_rate=%" PRIu64 ".%" PRIu64 "%% bypass=%" PRIu64
+        " stores=%" PRIu64 " evictions=%" PRIu64 " stale_reuse=%" PRIu64
+        " door_rejects=%" PRIu64 " failures=%" PRIu64 " long_routes=%" PRIu64
+        " map_updates=%" PRIu64 " timed_searches=%" PRIu64 " sample_search_ms=%.3f\n",
+        route_cache_report_turn, now, ROUTE_CACHE_SETS * ROUTE_CACHE_WAYS,
+        route_cache_stats.hits, route_cache_stats.misses, hit_permille / 10, hit_permille % 10,
+        route_cache_stats.bypasses, route_cache_stats.stores, route_cache_stats.evictions,
+        route_cache_stats.stale_reuses, route_cache_stats.door_rejects, route_cache_stats.failures,
+        route_cache_stats.long_routes, route_cache_stats.revisions, route_cache_stats.timed_searches, sample_ms);
+    memset(&route_cache_stats, 0, sizeof(route_cache_stats));
+    route_cache_report_turn = now;
+}
 
 static void clear_route_search_cache(void)
 {
@@ -391,6 +434,8 @@ long init_navigation(void)
 {
     route_query_revision++;
     clear_route_search_cache();
+    memset(&route_cache_stats, 0, sizeof(route_cache_stats));
+    route_cache_report_started = false;
     IanMap = (NavColour *)&game.navigation_map;
     init_navigation_map();
     triangulate_map(IanMap);
@@ -402,6 +447,7 @@ long init_navigation(void)
 long update_navigation_triangulation(long start_x, long start_y, long end_x, long end_y)
 {
     if (++route_query_revision == 0) clear_route_search_cache();
+    route_cache_stats.revisions++;
     long sx;
     long sy;
     long ex;
@@ -1894,9 +1940,13 @@ static TbBool route_search_doors_still_open(const struct RouteSearchEntry *entry
 static long cached_triangle_search(long from, long to, int32_t *route, int32_t *cost,
     int radius, TbBool backward, TriangleSearch search)
 {
+    route_cache_report_if_due();
     if (radius < CreatureRadius_Small || radius > CreatureRadius_Large ||
         nav_rulesA2B != navigation_rule_normal || from == to)
+    {
+        route_cache_stats.bypasses++;
         return search(from, to, route, cost);
+    }
     uint32_t allies = 0;
     if (physical_route_creature != NULL)
     {
@@ -1926,24 +1976,40 @@ static long cached_triangle_search(long from, long to, int32_t *route, int32_t *
             {
                 memcpy(route, entry->triangles, entry->count * sizeof(route[0]));
                 *cost = entry->cost;
+                route_cache_stats.hits++;
                 return (long)entry->count - 1;
             }
             // Live door state rejected this cached path; search again.
+            route_cache_stats.door_rejects++;
             entry->count = 0;
             replace = entry;
             break;
         }
     }
+    route_cache_stats.misses++;
+    TbBool timed = (route_cache_stats.misses % ROUTE_CACHE_TIMING_SAMPLE == 0);
+    uint64_t started = timed ? SDL_GetPerformanceCounter() : 0;
     long length = search(from, to, route, cost);
+    if (timed)
+    {
+        route_cache_stats.search_counter_ticks += SDL_GetPerformanceCounter() - started;
+        route_cache_stats.timed_searches++;
+    }
+    if (length < 0) route_cache_stats.failures++;
+    else if (length >= ROUTE_CACHE_TRIANGLES) route_cache_stats.long_routes++;
     // Do not cache failures or truncate long paths. Preserve existing fallback
     // and diagnostics even if the bounded cache cannot hold a route.
     if (length >= 0 && length < ROUTE_CACHE_TRIANGLES)
     {
         if (replace == NULL)
         {
+            route_cache_stats.evictions++;
             replace = &set[route_search_next[bucket]];
             route_search_next[bucket] = (route_search_next[bucket] + 1) % ROUTE_CACHE_WAYS;
         }
+        else if (replace->count != 0 && replace->key.revision != key.revision)
+            route_cache_stats.stale_reuses++;
+        route_cache_stats.stores++;
         replace->key = key;
         replace->cost = *cost;
         replace->count = (uint16_t)(length + 1);
