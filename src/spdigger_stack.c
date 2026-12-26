@@ -3470,11 +3470,10 @@ static long worker_assign_stack_transport(struct Thing *worker, struct DiggerSta
             if (event > 0 && is_my_player_number(worker->owner) && target->owner == game.neutral_player_num)
                 output_message(trap ? SMsg_DiscoveredTrap : SMsg_DiscoveredDoor,0);
         }
-        // An assignment to another idle worker does not consume this
-        // requester's opportunity to collect the next body on this subtile.
-        // Claims are inserted by worker_assign_transport immediately, by ID.
-        if (result == 2 && (task->task_type == DigTsk_PickUpUnconscious ||
-            task->task_type == DigTsk_SaveUnconscious)) continue;
+        // Assigning another idle worker does not consume this requester's
+        // opportunity to collect the next object on the same subtile. Claims
+        // are inserted immediately, by ID, for every transport type here.
+        if (result == 2) continue;
         return result == 1;
     }
     if (!found && task->task_type != DigTsk_PicksUpCrateToArm) { task->task_type = DigTsk_None; return -1; }

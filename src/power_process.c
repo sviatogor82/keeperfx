@@ -214,7 +214,9 @@ void process_disease(struct Thing *creatng)
                 && !creature_is_immune_to_spell_effect(thing, CSAfF_Disease)
                 && (cctrl->disease_caster_plyridx != game.neutral_player_num))
                 { // Apply the spell kind stored in 'active_disease_spell'.
-                    apply_spell_effect_to_thing(thing, cctrl->active_disease_spell, cctrl->exp_level, creatng->owner);
+                    const uint32_t origin = capture_spell_source_flags(creatng, cctrl->active_disease_spell);
+                    apply_spell_effect_with_origin_from(thing, cctrl->active_disease_spell, cctrl->exp_level,
+                        creatng->owner, (origin & TAF_CaptureCreature) ? cctrl->disease_caster_plyridx : creatng->owner, origin);
                     tngcctrl->disease_caster_plyridx = cctrl->disease_caster_plyridx;
                 }
                 // Per thing code ends.
@@ -230,7 +232,8 @@ void process_disease(struct Thing *creatng)
     }
     if (((get_gameturn() - cctrl->disease_start_turn) % game.conf.rules[creatng->owner].magic.disease_lose_health_time) == 0)
     {
-        apply_damage_to_thing_and_display_health(creatng, game.conf.rules[creatng->owner].magic.disease_lose_percentage_health * cctrl->max_health / 100, cctrl->disease_caster_plyridx);
+        apply_attributed_creature_damage(creatng, game.conf.rules[creatng->owner].magic.disease_lose_percentage_health * cctrl->max_health / 100,
+            cctrl->disease_caster_plyridx, capture_spell_source_flags(creatng, cctrl->active_disease_spell));
     }
 }
 
@@ -303,12 +306,14 @@ void update_god_lightning_ball(struct Thing *thing)
         if (!thing_exists(target))
             break;
         shotst = get_shot_model_stats(thing->model);
-        apply_damage_to_thing_and_display_health(target, shotst->damage, thing->owner);
+        if (target->health < 0)
+            break;
+        apply_attributed_creature_damage(target, shotst->damage, thing->owner, capture_source_flags(thing));
         if (target->health < 0)
         {
             struct CreatureControl* cctrl = creature_control_get_from_thing(target);
             cctrl->shot_model = thing->model;
-            kill_creature(target, INVALID_THING, thing->owner, CrDed_DiedInBattle);
+            kill_creature_from_shot(target, get_parent_thing(thing), thing->owner, shotst, capture_source_flags(thing), CrDed_DiedInBattle);
         }
         thing->shot.target_idx = 0;
         break;
@@ -743,8 +748,11 @@ void timebomb_explode(struct Thing *creatng)
     struct Thing *shotng = create_shot(&creatng->mappos, spconf->shot_model, creatng->owner);
     if (!thing_is_invalid(shotng))
     {
-        create_used_effect_or_element(&creatng->mappos, shotst->explode.effect1_model, creatng->owner, creatng->index);
-        create_used_effect_or_element(&creatng->mappos, shotst->explode.effect2_model, creatng->owner, creatng->index);
+        capture_set_source(shotng, capture_spell_source_flags(creatng, cctrl->active_timebomb_spell) | capture_shot_policy(shotst));
+        struct Thing *effect1 = create_used_effect_or_element(&creatng->mappos, shotst->explode.effect1_model, creatng->owner, creatng->index);
+        struct Thing *effect2 = create_used_effect_or_element(&creatng->mappos, shotst->explode.effect2_model, creatng->owner, creatng->index);
+        capture_set_source(effect1, capture_source_flags(shotng));
+        capture_set_source(effect2, capture_source_flags(shotng));
         if (shotst->explode.around_effect1_model != 0)
         {
             create_effect_around_thing(creatng, shotst->explode.around_effect1_model);

@@ -134,8 +134,10 @@ TbBool detonate_shot(struct Thing *shotng, TbBool destroy)
         HitTargetFlags hit_targets = hit_type_to_hit_targets(shotst->area_hit_type);
         explosion_affecting_area(shotng, &shotng->mappos, dist, damage, shotst->area_blow, hit_targets);
     }
-    create_used_effect_or_element(&shotng->mappos, shotst->explode.effect1_model, shotng->owner, shotng->parent_idx); //Parent of explosion is set to caster creature/trap
-    create_used_effect_or_element(&shotng->mappos, shotst->explode.effect2_model, shotng->owner, shotng->parent_idx);
+    struct Thing *effect1 = create_used_effect_or_element(&shotng->mappos, shotst->explode.effect1_model, shotng->owner, shotng->parent_idx);
+    struct Thing *effect2 = create_used_effect_or_element(&shotng->mappos, shotst->explode.effect2_model, shotng->owner, shotng->parent_idx);
+    capture_set_source(effect1, capture_source_flags(shotng));
+    capture_set_source(effect2, capture_source_flags(shotng));
     if (shotst->explode.around_effect1_model != 0)
     {
         create_effect_around_thing(shotng, shotst->explode.around_effect1_model);
@@ -1025,21 +1027,8 @@ void shot_kill_creature(struct Thing *shotng, struct Thing *creatng)
     creatng->health = -1;
     struct CreatureControl* cctrl = creature_control_get_from_thing(creatng);
     cctrl->shot_model = shotng->model;
-    struct Thing *killertng;
-    CrDeathFlags dieflags;
-    if (shotng->index == shotng->parent_idx) {
-        killertng = INVALID_THING;
-        dieflags = CrDed_DiedInBattle;
-    } else {
-        killertng = thing_get(shotng->parent_idx);
-        dieflags = CrDed_DiedInBattle | ((shotst->model_flags & ShMF_NoStun)?CrDed_NoUnconscious:0) | ((shotst->model_flags & ShMF_BlocksRebirth)? CrDed_NoRebirth : 0);
-    }
-    // Friendly fire should kill the creature, not knock out
-    if (players_creatures_tolerate_each_other(shotng->owner,creatng->owner) &! (game.conf.rules[shotng->owner].game.classic_bugs_flags & ClscBug_FriendlyFaint))
-    {
-        dieflags |= CrDed_NoUnconscious;
-    }
-    kill_creature(creatng, killertng, shotng->owner, dieflags);
+    struct Thing *killertng = get_parent_thing(shotng);
+    kill_creature_from_shot(creatng, killertng, shotng->owner, shotst, capture_source_flags(shotng), CrDed_DiedInBattle);
 }
 
 /*
@@ -1094,11 +1083,7 @@ long melee_shot_hit_creature_at(struct Thing *shotng, struct Thing *trgtng, stru
             play_creature_sound(trgtng, CrSnd_Hit, 3, 0);
         }
         create_relevant_effect_for_shot_hitting_thing(shotng, trgtng);
-        if (!thing_is_invalid(shooter)) {
-            damage = apply_damage_to_thing_and_display_health(trgtng, damage, shooter->owner);
-        } else {
-            damage = apply_damage_to_thing_and_display_health(trgtng, damage, -1);
-        }
+        damage = apply_attributed_creature_damage(trgtng, damage, shotng->owner, capture_source_flags(shotng));
         if (shotst->model_flags & ShMF_LifeDrain)
         {
             give_shooter_drained_health(shooter, damage / 2);
@@ -1111,7 +1096,7 @@ long melee_shot_hit_creature_at(struct Thing *shotng, struct Thing *trgtng, stru
             {
                 spell_level = scctrl->exp_level;
             }
-            apply_spell_effect_to_thing(trgtng, shotst->cast_spell_kind, spell_level, shotng->owner);
+            apply_spell_effect_with_origin(trgtng, shotst->cast_spell_kind, spell_level, shotng->owner, capture_source_flags(shotng));
             struct SpellConfig *spconf = get_spell_config(shotst->cast_spell_kind);
             if (flag_is_set(spconf->spell_flags, CSAfF_Disease))
             {
@@ -1279,12 +1264,7 @@ long shot_hit_creature_at(struct Thing *shotng, struct Thing *trgtng, struct Coo
     }
     if (shotng->shot.damage != 0)
     {
-        HitPoints damage_done;
-        if (thing_exists(shooter)) {
-            damage_done = apply_damage_to_thing_and_display_health(trgtng, shotng->shot.damage, shooter->owner);
-        } else {
-            damage_done = apply_damage_to_thing_and_display_health(trgtng, shotng->shot.damage, -1);
-        }
+        HitPoints damage_done = apply_attributed_creature_damage(trgtng, shotng->shot.damage, shotng->owner, capture_source_flags(shotng));
         if (shotst->model_flags & ShMF_LifeDrain)
         {
             give_shooter_drained_health(shooter, damage_done / 2);
@@ -1305,7 +1285,7 @@ long shot_hit_creature_at(struct Thing *shotng, struct Thing *trgtng, struct Coo
         {
             spell_level = scctrl->exp_level;
         }
-        apply_spell_effect_to_thing(trgtng, shotst->cast_spell_kind, spell_level, shotng->owner);
+        apply_spell_effect_with_origin(trgtng, shotst->cast_spell_kind, spell_level, shotng->owner, capture_source_flags(shotng));
         struct SpellConfig *spconf = get_spell_config(shotst->cast_spell_kind);
         if (flag_is_set(spconf->spell_flags, CSAfF_Disease))
         {
@@ -1775,7 +1755,7 @@ TngUpdateRet update_shot(struct Thing *thing)
                   {
                       shotst = get_shot_model_stats(ShM_GodLightBall);
                       draw_lightning(&thing->mappos,&target->mappos, shotst->effect_spacing, shotst->effect_id);
-                      apply_damage_to_thing_and_display_health(target, shotst->damage, thing->owner);
+                      apply_attributed_creature_damage(target, shotst->damage, thing->owner, capture_source_flags(thing));
                   }
                 }
                 break;
@@ -1815,6 +1795,7 @@ struct Thing *create_shot(struct Coord3d *pos, ThingModel model, unsigned short 
     }
     thing->creation_turn = get_gameturn();
     thing->class_id = TCls_Shot;
+    thing->flags |= TAF_CaptureKnown;
     thing->model = model;
     memcpy(&thing->mappos,pos,sizeof(struct Coord3d));
     // save the origin of the shot

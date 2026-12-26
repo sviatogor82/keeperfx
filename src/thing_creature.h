@@ -46,6 +46,7 @@ extern "C" {
 #pragma pack(1)
 
 struct Thing;
+struct ShotConfigStats;
 
 enum ThingPickFlags {
     TPF_None             = 0x00,
@@ -62,6 +63,7 @@ enum CreatureDeathFlags {
     CrDed_NotReallyDying = 0x08, /**< Set if it's not really death, it either transforms or leaves. */
     CrDed_NoRebirth      = 0x10, /**< Set if the death blocks it from resurrecting */
     CrDed_NoPoolReturn   = 0x20, /**< Do not return this creature to the pool on removal (evolution). */
+    CrDed_UseShotOwner    = 0x40, /**< Creature-origin lethal damage retains an authoritative player even without its original caster. */
 };
 
 struct CreatureStorage {
@@ -83,6 +85,15 @@ TbBool creature_count_below_map_limit(TbBool temp_creature);
 long move_creature(struct Thing *thing);
 struct Thing* kill_creature(struct Thing *creatng, struct Thing *killertng,
     PlayerNumber killer_plyr_idx, CrDeathFlags flags);
+uint32_t capture_source_flags(const struct Thing *source);
+void capture_set_source(struct Thing *target, uint32_t source_flags);
+uint32_t capture_shot_policy(const struct ShotConfigStats *shotst);
+HitPoints apply_attributed_creature_damage(struct Thing *victim, HitPoints damage, PlayerNumber owner, uint32_t source_flags);
+uint32_t capture_spell_source_flags(const struct Thing *victim, SpellKind spell_idx);
+void apply_spell_effect_with_origin(struct Thing *thing, SpellKind spell_idx, CrtrExpLevel spell_level, PlayerNumber plyr_idx, uint32_t source_flags);
+void apply_spell_effect_with_origin_from(struct Thing *thing, SpellKind spell_idx, CrtrExpLevel spell_level, PlayerNumber plyr_idx, PlayerNumber source_owner, uint32_t source_flags);
+void kill_creature_from_shot(struct Thing *victim, struct Thing *caster, PlayerNumber owner,
+    const struct ShotConfigStats *shotst, uint32_t source_flags, CrDeathFlags flags);
 void update_creature_count(struct Thing *thing);
 TngUpdateRet process_creature_state(struct Thing *thing);
 
@@ -163,10 +174,10 @@ void clean_spell_effect_f(struct Thing *thing, unsigned long spell_flags, const 
 TbResult script_use_spell_on_creature(PlayerNumber plyr_idx, struct Thing *thing, SpellKind spkind, CrtrExpLevel spell_level);
 TbResult script_use_spell_on_creature_with_criteria(PlayerNumber plyr_idx, ThingModel crmodel, short criteria, SpellKind spkind, CrtrExpLevel spell_level);
 void apply_spell_effect_to_thing(struct Thing *thing, SpellKind spell_idx, CrtrExpLevel spell_level, PlayerNumber plyr_idx);
-void first_apply_spell_effect_to_thing(struct Thing *thing, SpellKind spell_idx, CrtrExpLevel spell_level, PlayerNumber plyr_idx);
-void reapply_spell_effect_to_thing(struct Thing *thing, SpellKind spell_idx, CrtrExpLevel spell_level, PlayerNumber plyr_idx, int slot_idx);
+void first_apply_spell_effect_to_thing(struct Thing *thing, SpellKind spell_idx, CrtrExpLevel spell_level, PlayerNumber plyr_idx, PlayerNumber source_owner, uint32_t source_flags);
+void reapply_spell_effect_to_thing(struct Thing *thing, SpellKind spell_idx, CrtrExpLevel spell_level, PlayerNumber plyr_idx, int slot_idx, PlayerNumber source_owner, uint32_t source_flags);
 void terminate_thing_spell_effect(struct Thing *thing, SpellKind spell_idx);
-void process_thing_spell_damage_or_heal_effects(struct Thing *thing, SpellKind spell_idx, CrtrExpLevel caster_level, PlayerNumber caster_owner);
+void process_thing_spell_damage_or_heal_effects(struct Thing *thing, SpellKind spell_idx, CrtrExpLevel caster_level, PlayerNumber caster_owner, PlayerNumber damage_owner);
 void process_thing_spell_effects(struct Thing *thing);
 void process_thing_spell_effects_while_blocked(struct Thing *thing);
 void delete_armour_effects_attached_to_creature(struct Thing *thing);

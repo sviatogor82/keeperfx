@@ -2060,6 +2060,8 @@ TbBool perform_action_on_all_creatures_in_group(struct Thing *thing, Thing_Bool_
 TbBool electricity_affecting_thing(struct Thing *tngsrc, struct Thing *tngdst, const struct Coord3d *pos,
     MapCoord max_dist, HitPoints max_damage, PlayerNumber owner)
 {
+    if (thing_is_creature(tngdst) && tngdst->health < 0)
+        return false;
     TbBool affected = false;
     if (!line_of_sight_3d(pos, &tngdst->mappos)) {
         max_dist /= 3;
@@ -2084,7 +2086,7 @@ TbBool electricity_affecting_thing(struct Thing *tngsrc, struct Thing *tngdst, c
         // If the thing is a dying creature
         if ((tngdst->class_id == TCls_Creature) && (tngdst->health < 0))
         {
-            kill_creature(tngdst, tngsrc, owner, CrDed_DiedInBattle);
+            kill_creature(tngdst, tngsrc, owner, CrDed_DiedInBattle | CrDed_NoUnconscious);
             affected = true;
         }
     }

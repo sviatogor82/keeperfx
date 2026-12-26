@@ -646,15 +646,9 @@ short process_player_manufacturing(PlayerNumber plyr_idx)
     {
     case TCls_Trap:
         dungeon->lvstats.manufactured_traps++;
-        // If that's local player - make a message
-        if (is_my_player_number(plyr_idx))
-            output_message(SMsg_ManufacturedTrap, 0);
         break;
     case TCls_Door:
         dungeon->lvstats.manufactured_doors++;
-        // If that's local player - make a message
-        if (is_my_player_number(plyr_idx))
-            output_message(SMsg_ManufacturedDoor, 0);
         break;
     default:
         ERRORLOG("Invalid type of new manufacture: %d (%s)",(int)dungeon->manufacture_class, thing_class_code_name(dungeon->manufacture_class));

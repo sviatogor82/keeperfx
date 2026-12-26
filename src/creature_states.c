@@ -703,7 +703,7 @@ TbBool creature_is_being_unconscious(const struct Thing *thing)
         return false;
 }
 
-TbBool creature_can_be_set_unconscious(const struct Thing *creatng, const struct Thing *killertng, CrDeathFlags flags)
+TbBool creature_can_be_set_unconscious(const struct Thing *creatng, PlayerNumber capturing_player, CrDeathFlags flags)
 {
     if (flag_is_set(flags, CrDed_NoUnconscious))
     {
@@ -711,11 +711,11 @@ TbBool creature_can_be_set_unconscious(const struct Thing *creatng, const struct
     }
     if (THING_RANDOM(creatng, 100) >= game.conf.rules[creatng->owner].creature.stun_without_prison_chance)
     {
-        if (!player_has_room_of_role(killertng->owner, RoRoF_Prison))
+        if (!player_has_room_of_role(capturing_player, RoRoF_Prison))
         {
             return false;
         }
-        if (!player_creature_tends_to(killertng->owner, CrTend_Imprison))
+        if (!player_creature_tends_to(capturing_player, CrTend_Imprison))
         {
             return false;
         }
@@ -4268,6 +4268,7 @@ void remove_health_from_thing_and_display_health(struct Thing *thing, HitPoints 
 {
     if ((thing->health >= 0) && (delta > 0))
     {
+        thing->flags &= ~TAF_CapturePendingMask;
         thing->creature.health_bar_turns = 8;
         thing->health -= delta;
     }

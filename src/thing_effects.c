@@ -335,6 +335,7 @@ void move_effect_blocked(struct Thing *thing, struct Coord3d *prev_pos, struct C
           effmodel = eestat->water_effmodel;
           if (effmodel > 0) {
               efftng = create_effect(prev_pos, effmodel, thing->owner);
+              capture_set_source(efftng, capture_source_flags(thing));
               TRACE_THING(efftng);
           }
           long sample_id = eestat->water_snd_smpid;
@@ -349,6 +350,7 @@ void move_effect_blocked(struct Thing *thing, struct Coord3d *prev_pos, struct C
             effmodel = eestat->lava_effmodel;
             if (effmodel > 0) {
                 efftng = create_effect(prev_pos, effmodel, thing->owner);
+              capture_set_source(efftng, capture_source_flags(thing));
                 TRACE_THING(efftng);
             }
             long sample_id = eestat->lava_snd_smpid;
@@ -362,6 +364,7 @@ void move_effect_blocked(struct Thing *thing, struct Coord3d *prev_pos, struct C
             effmodel = eestat->solidgnd_effmodel;
             if (effmodel > 0) {
                 efftng = create_effect(prev_pos, effmodel, thing->owner);
+              capture_set_source(efftng, capture_source_flags(thing));
                 TRACE_THING(efftng);
             }
             long sample_id = eestat->solidgnd_snd_smpid;
@@ -470,6 +473,7 @@ TngUpdateRet update_effect_element(struct Thing *elemtng)
           struct Thing *subeff = create_effect_element(&elemtng->mappos, eestats->subeffect_model, elemtng->owner);
           if (!thing_is_invalid(subeff))
           {
+              capture_set_source(subeff, capture_source_flags(elemtng));
               subeff->move_angle_xy = elemtng->move_angle_xy;
           }
       }
@@ -694,6 +698,7 @@ void effect_generate_effect_elements(const struct Thing *thing)
                 continue;
             long n = effcst->kind_min + UNSYNC_RANDOM(effcst->kind_max - effcst->kind_min + 1);
             elemtng = create_effect_element(&thing->mappos, n, thing->owner);
+            capture_set_source(elemtng, capture_source_flags(thing));
             TRACE_THING(elemtng);
             if (thing_is_invalid(elemtng))
                 break;
@@ -726,6 +731,7 @@ void effect_generate_effect_elements(const struct Thing *thing)
             arg = (mag << 7) + k/effcst->elements_count;
             set_coords_to_cylindric_shift(&pos, &thing->mappos, mag, arg, 0);
             elemtng = create_effect_element(&pos, n, thing->owner);
+            capture_set_source(elemtng, capture_source_flags(thing));
             elemtng->move_angle_xy = thing->move_angle_xy;
             TRACE_THING(elemtng);
             SYNCDBG(18,"Created %s",thing_model_name(elemtng));
@@ -744,6 +750,7 @@ void effect_generate_effect_elements(const struct Thing *thing)
             arg = (mag << 7) + k/effcst->elements_count;
             set_coords_to_cylindric_shift(&pos, &thing->mappos, 16*mag, arg, 0);
             elemtng = create_effect_element(&pos, n, thing->owner);
+            capture_set_source(elemtng, capture_source_flags(thing));
             elemtng->move_angle_xy = arg;
             TRACE_THING(elemtng);
             k += DEGREES_360;
@@ -879,6 +886,7 @@ struct Thing *create_effect(const struct Coord3d *pos, ThingModel effmodel, Play
     }
     thing->creation_turn = get_gameturn();
     thing->class_id = TCls_Effect;
+    thing->flags |= TAF_CaptureKnown;
     thing->model = effmodel;
     thing->mappos.x.val = pos->x.val;
     thing->mappos.y.val = pos->y.val;
@@ -936,6 +944,7 @@ struct Thing *create_used_effect_or_element(const struct Coord3d *pos, EffectOrE
         struct Thing* parent = get_parent_thing(efftng);
         efftng->shot_effect.parent_class_id = parent->class_id;
         efftng->shot_effect.parent_model = parent->model;
+        capture_set_source(efftng, capture_source_flags(parent));
     }
     return efftng;
 }
@@ -986,7 +995,6 @@ TbBool destroy_effect_thing(struct Thing *efftng)
 TbBool explosion_affecting_thing(struct Thing *tngsrc, struct Thing *tngdst, const struct Coord3d *pos,
     MapCoordDelta max_dist, HitPoints max_damage, long blow_strength, struct ShotConfigStats* shotst)
 {
-    unsigned long shot_model_flags = shotst->model_flags;
     PlayerNumber owner = tngsrc->owner;
     if (thing_is_deployed_door(tngdst))
     {
@@ -1006,12 +1014,15 @@ TbBool explosion_affecting_thing(struct Thing *tngsrc, struct Thing *tngdst, con
         {
             if (tngdst->class_id == TCls_Creature)
             {
+                // A previously lethal damage event must not be re-attributed to this explosion.
+                if (tngdst->health < 0)
+                    return false;
                 struct Thing* origtng = get_parent_thing(tngsrc);
                 if (max_damage > 0)
                 {
                     HitPoints damage = get_radially_decaying_value(max_damage, max_dist / 4, 3 * max_dist / 4, distance) + 1;
                     SYNCDBG(7,"Causing %d damage to %s at distance %d",(int)damage,thing_model_name(tngdst),(int)distance);
-                    apply_damage_to_thing_and_display_health(tngdst, damage, owner);
+                    apply_attributed_creature_damage(tngdst, damage, owner, capture_source_flags(tngsrc) | capture_shot_policy(shotst));
                     if (flag_is_set(shotst->model_flags,ShMF_LifeDrain))
                     {
                         give_shooter_drained_health(origtng, damage / 2);
@@ -1037,7 +1048,7 @@ TbBool explosion_affecting_thing(struct Thing *tngsrc, struct Thing *tngdst, con
                     {
                         spell_level = scctrl->exp_level;
                     }
-                    apply_spell_effect_to_thing(tngdst, shotst->cast_spell_kind, spell_level, owner);
+                    apply_spell_effect_with_origin(tngdst, shotst->cast_spell_kind, spell_level, owner, capture_source_flags(tngsrc) | capture_shot_policy(shotst));
                     struct SpellConfig *spconf = get_spell_config(shotst->cast_spell_kind);
                     if (flag_is_set(spconf->spell_flags, CSAfF_Disease))
                     {
@@ -1048,16 +1059,7 @@ TbBool explosion_affecting_thing(struct Thing *tngsrc, struct Thing *tngdst, con
                 {
                     struct CreatureBattle* battle = creature_battle_get_from_thing(origtng);
                     CrDeathFlags dieflags = (!creature_battle_invalid(battle)) ? CrDed_DiedInBattle : CrDed_Default;
-                    // Explosions kill rather than only stun friendly creatures when imprison is on
-                    if ((players_creatures_tolerate_each_other(tngsrc->owner,tngdst->owner) && !flag_is_set(game.conf.rules[owner].game.classic_bugs_flags,ClscBug_FriendlyFaint)) || (flag_is_set(shot_model_flags,ShMF_NoStun)) )
-                    {
-                        dieflags |= CrDed_NoUnconscious;
-                    }
-                    if ((shot_model_flags & ShMF_BlocksRebirth))
-                    {
-                        dieflags |= CrDed_NoRebirth;
-                    }
-                    kill_creature(tngdst, origtng, -1, dieflags);
+                    kill_creature_from_shot(tngdst, origtng, owner, shotst, capture_source_flags(tngsrc), dieflags);
                     affected = true;
                 }
             }
@@ -1182,7 +1184,9 @@ long explosion_effect_affecting_map_block(struct Thing *efftng, struct Thing *tn
         } else
         if (effect_can_affect_thing(efftng, thing))
         {
-            if (explosion_affecting_thing(tngsrc, thing, &efftng->mappos, max_dist, max_damage, blow_strength, shotst))
+            // The effect is the source object. Its parent is already the
+            // caster; passing the parent itself would resolve one level too far.
+            if (explosion_affecting_thing(efftng, thing, &efftng->mappos, max_dist, max_damage, blow_strength, shotst))
             {
                 num_affected++;
             }
@@ -1445,7 +1449,7 @@ TbBool poison_cloud_affecting_thing(struct Thing *tngsrc, struct Thing *tngdst, 
                         HitPoints damage;
                         damage = get_radially_decaying_value(max_damage, max_dist / 4, 3 * max_dist / 4, distance) + 1;
                         SYNCDBG(7, "Causing %d damage to %s at distance %d", (int)damage, thing_model_name(tngdst), (int)distance);
-                        apply_damage_to_thing_and_display_health(tngdst, damage, tngsrc->owner);
+                        apply_attributed_creature_damage(tngdst, damage, tngsrc->owner, capture_source_flags(tngsrc));
                     }
                     break;
                 case AAffT_GasDamageEffect:
@@ -1454,14 +1458,14 @@ TbBool poison_cloud_affecting_thing(struct Thing *tngsrc, struct Thing *tngdst, 
                         HitPoints damage;
                         damage = get_radially_decaying_value(max_damage, 3 * max_dist / 4, max_dist / 4, distance) + 1;
                         SYNCDBG(7, "Causing %d damage to %s at distance %d", (int)damage, thing_model_name(tngdst), (int)distance);
-                        apply_damage_to_thing_and_display_health(tngdst, damage, tngsrc->owner);
+                        apply_attributed_creature_damage(tngdst, damage, tngsrc->owner, capture_source_flags(tngsrc));
                     }
                     spconf = get_spell_config(spell_idx);
                     if ((!creature_under_spell_effect(tngdst, spconf->spell_flags)) && (!creature_is_immune_to_spell_effect(tngdst, spconf->spell_flags)))
                     {
                         struct CreatureControl *srcctrl;
                         srcctrl = creature_control_get_from_thing(tngsrc);
-                        apply_spell_effect_to_thing(tngdst, spell_idx, srcctrl->exp_level, tngsrc->owner);
+                        apply_spell_effect_with_origin(tngdst, spell_idx, srcctrl->exp_level, tngsrc->owner, capture_source_flags(tngsrc));
                     }
                     break;
                 case AAffT_GasEffect:
@@ -1470,7 +1474,7 @@ TbBool poison_cloud_affecting_thing(struct Thing *tngsrc, struct Thing *tngdst, 
                     {
                         struct CreatureControl *srcctrl;
                         srcctrl = creature_control_get_from_thing(tngsrc);
-                        apply_spell_effect_to_thing(tngdst, spell_idx, srcctrl->exp_level, tngsrc->owner);
+                        apply_spell_effect_with_origin(tngdst, spell_idx, srcctrl->exp_level, tngsrc->owner, capture_source_flags(tngsrc));
                     }
                     break;
                 default:

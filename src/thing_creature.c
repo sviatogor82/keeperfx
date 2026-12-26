@@ -1464,7 +1464,10 @@ void update_aura_effect_to_thing(struct Thing *thing, SpellKind spell_idx)
     }
 }
 
-void first_apply_spell_effect_to_thing(struct Thing *thing, SpellKind spell_idx, CrtrExpLevel spell_level, PlayerNumber plyr_idx)
+static CrtrExpLevel capture_encode_spell_level(CrtrExpLevel level, uint32_t source_flags);
+static uint32_t capture_decode_spell_source(CrtrExpLevel level);
+
+void first_apply_spell_effect_to_thing(struct Thing *thing, SpellKind spell_idx, CrtrExpLevel spell_level, PlayerNumber plyr_idx, PlayerNumber source_owner, uint32_t source_flags)
 {
     if (spell_level > SPELL_MAX_LEVEL)
     {
@@ -1478,14 +1481,17 @@ void first_apply_spell_effect_to_thing(struct Thing *thing, SpellKind spell_idx,
         if (set_thing_spell_flags(thing, spell_idx, duration, spell_level)
         || spell_is_continuous(spell_idx, duration))
         {
-            fill_spell_slot(thing, spell_idx, duration, spell_level, plyr_idx, i);
+            fill_spell_slot(thing, spell_idx, duration, capture_encode_spell_level(spell_level, source_flags), plyr_idx, i);
+            if ((source_flags & TAF_CaptureCreature) && flag_is_set(get_spell_config(spell_idx)->spell_flags, CSAfF_Disease) &&
+                creature_under_spell_effect(thing, CSAfF_Disease))
+                creature_control_get_from_thing(thing)->disease_caster_plyridx = source_owner;
             update_aura_effect_to_thing(thing, spell_idx);
         }
     }
     return;
 }
 
-void reapply_spell_effect_to_thing(struct Thing *thing, SpellKind spell_idx, CrtrExpLevel spell_level, PlayerNumber plyr_idx, int slot_idx)
+void reapply_spell_effect_to_thing(struct Thing *thing, SpellKind spell_idx, CrtrExpLevel spell_level, PlayerNumber plyr_idx, int slot_idx, PlayerNumber source_owner, uint32_t source_flags)
 {
     if (spell_level > SPELL_MAX_LEVEL)
     {
@@ -1499,14 +1505,28 @@ void reapply_spell_effect_to_thing(struct Thing *thing, SpellKind spell_idx, Crt
         struct CreatureControl *cctrl = creature_control_get_from_thing(thing);
         struct CastedSpellData *cspell = &cctrl->casted_spells[slot_idx];
         cspell->duration = duration;
-        cspell->caster_level = spell_level;
+        cspell->caster_level = capture_encode_spell_level(spell_level, source_flags);
         cspell->caster_owner = plyr_idx;
+        if ((source_flags & TAF_CaptureCreature) && flag_is_set(get_spell_config(spell_idx)->spell_flags, CSAfF_Disease) &&
+            creature_under_spell_effect(thing, CSAfF_Disease))
+            cctrl->disease_caster_plyridx = source_owner;
         update_aura_effect_to_thing(thing, spell_idx);
     }
     return;
 }
 
 void apply_spell_effect_to_thing(struct Thing *thing, SpellKind spell_idx, CrtrExpLevel spell_level, PlayerNumber plyr_idx)
+{
+    // Keeper powers, script, temple, and cheats are not creature attacks.
+    apply_spell_effect_with_origin(thing, spell_idx, spell_level, plyr_idx, TAF_CaptureKnown);
+}
+
+void apply_spell_effect_with_origin(struct Thing *thing, SpellKind spell_idx, CrtrExpLevel spell_level, PlayerNumber plyr_idx, uint32_t source_flags)
+{
+    apply_spell_effect_with_origin_from(thing, spell_idx, spell_level, plyr_idx, plyr_idx, source_flags);
+}
+
+void apply_spell_effect_with_origin_from(struct Thing *thing, SpellKind spell_idx, CrtrExpLevel spell_level, PlayerNumber plyr_idx, PlayerNumber source_owner, uint32_t source_flags)
 {
     struct CreatureControl *cctrl = creature_control_get_from_thing(thing);
     if (creature_control_invalid(cctrl))
@@ -1548,7 +1568,7 @@ void apply_spell_effect_to_thing(struct Thing *thing, SpellKind spell_idx, CrtrE
     // Check for damage/heal one-time effect.
     if ((spconf->damage != 0) && (spconf->damage_frequency == 0))
     {
-        process_thing_spell_damage_or_heal_effects(thing, spell_idx, spell_level, plyr_idx);
+        process_thing_spell_damage_or_heal_effects(thing, spell_idx, capture_encode_spell_level(spell_level, source_flags), plyr_idx, source_owner);
         if (spconf->spell_flags == 0
         && !spell_is_continuous(spell_idx, duration))
         {
@@ -1574,11 +1594,11 @@ void apply_spell_effect_to_thing(struct Thing *thing, SpellKind spell_idx, CrtrE
     {
         if (cctrl->casted_spells[i].spkind == spell_idx)
         {
-            reapply_spell_effect_to_thing(thing, spell_idx, spell_level, plyr_idx, i);
+            reapply_spell_effect_to_thing(thing, spell_idx, spell_level, plyr_idx, i, source_owner, source_flags);
             return; // Exit the function, spell is already active.
         }
     }
-    first_apply_spell_effect_to_thing(thing, spell_idx, spell_level, plyr_idx);
+    first_apply_spell_effect_to_thing(thing, spell_idx, spell_level, plyr_idx, source_owner, source_flags);
 }
 
 void terminate_thing_spell_effect(struct Thing *thing, SpellKind spell_idx)
@@ -1867,8 +1887,10 @@ void process_thing_spell_teleport_effects(struct Thing *thing, struct CastedSpel
     }
 }
 
-void process_thing_spell_damage_or_heal_effects(struct Thing *thing, SpellKind spell_idx, CrtrExpLevel caster_level, PlayerNumber caster_owner)
+void process_thing_spell_damage_or_heal_effects(struct Thing *thing, SpellKind spell_idx, CrtrExpLevel caster_level, PlayerNumber caster_owner, PlayerNumber damage_owner)
 {
+    const uint32_t source_flags = capture_decode_spell_source(caster_level);
+    caster_level &= 0x0F;
     struct CreatureControl *cctrl = creature_control_get_from_thing(thing);
     struct SpellConfig *spconf = get_spell_config(spell_idx);
     HitPoints damage;
@@ -1906,7 +1928,7 @@ void process_thing_spell_damage_or_heal_effects(struct Thing *thing, SpellKind s
     // Apply damage.
     if (damage >= 0)
     {
-        apply_damage_to_thing_and_display_health(thing, damage, caster_owner);
+        apply_attributed_creature_damage(thing, damage, damage_owner, source_flags);
     }
     else // Or heal if damage is negative.
     {
@@ -1945,7 +1967,11 @@ void process_thing_spell_effects(struct Thing *thing)
         {
             if (cspell->duration % spconf->damage_frequency == 0)
             {
-                process_thing_spell_damage_or_heal_effects(thing, cspell->spkind, cspell->caster_level, cspell->caster_owner);
+                PlayerNumber damage_owner = cspell->caster_owner;
+                if ((capture_decode_spell_source(cspell->caster_level) & TAF_CaptureCreature) &&
+                    cspell->spkind == cctrl->active_disease_spell && flag_is_set(spconf->spell_flags, CSAfF_Disease))
+                    damage_owner = cctrl->disease_caster_plyridx;
+                process_thing_spell_damage_or_heal_effects(thing, cspell->spkind, cspell->caster_level, cspell->caster_owner, damage_owner);
             }
         }
         // Process spell with teleport flag.
@@ -2304,7 +2330,8 @@ void creature_cast_spell(struct Thing *castng, SpellKind spl_idx, CrtrExpLevel s
         {
             thing_play_sample(castng, spconf->caster_affect_sound + SOUND_RANDOM(spconf->caster_sounds_count), NORMAL_PITCH, 0, 3, 0, 4, FULL_LOUDNESS);
         }
-        apply_spell_effect_to_thing(castng, spl_idx, cctrl->exp_level, castng->owner);
+        apply_spell_effect_with_origin(castng, spl_idx, cctrl->exp_level, castng->owner,
+            capture_source_flags(castng) | (spconf->shot_model > 0 ? capture_shot_policy(get_shot_model_stats(spconf->shot_model)) : 0));
     }
     else if (spconf->shot_model > 0)
     {
@@ -2334,6 +2361,8 @@ void creature_cast_spell(struct Thing *castng, SpellKind spl_idx, CrtrExpLevel s
     if (!thing_is_invalid(effect))
     {
         effect->parent_idx = castng->index;
+        capture_set_source(effect, capture_source_flags(castng) |
+            (spconf->shot_model > 0 ? capture_shot_policy(get_shot_model_stats(spconf->shot_model)) : 0));
     }
 }
 
@@ -3172,7 +3201,8 @@ struct Thing* thing_death_gas_and_flesh_explosion(struct Thing *thing)
     pos.x.val = thing->mappos.x.val;
     pos.y.val = thing->mappos.y.val;
     pos.z.val = thing->mappos.z.val+i;
-    create_effect(&pos, TngEff_Gas3, thing->owner);
+    struct Thing *gas = create_effect(&pos, TngEff_Gas3, thing->owner);
+    capture_set_source(gas, capture_source_flags(thing));
     struct Thing* deadtng = destroy_creature_and_create_corpse(thing, DCrSt_Dead);
     if (thing_is_invalid(deadtng))
     {
@@ -3462,8 +3492,123 @@ void delete_familiars_attached_to_creature(struct Thing* sumntng)
     }
 }
 
+uint32_t capture_shot_policy(const struct ShotConfigStats *shotst)
+{
+    return (flag_is_set(shotst->model_flags, ShMF_NoStun) ? TAF_CaptureNoStun : 0) |
+        (flag_is_set(shotst->model_flags, ShMF_BlocksRebirth) ? TAF_CaptureNoRebirth : 0);
+}
+
+uint32_t capture_source_flags(const struct Thing *source)
+{
+    if (!thing_exists(source))
+        return TAF_CaptureKnown;
+    if (thing_is_creature(source))
+        return TAF_CaptureKnown | TAF_CaptureCreature;
+    uint32_t flags = source->flags & TAF_CaptureSourceMask;
+    if (source->class_id == TCls_Shot)
+    {
+        flags |= capture_shot_policy(get_shot_model_stats(source->model));
+        if (!(flags & TAF_CaptureKnown) && thing_is_creature(get_parent_thing(source)))
+            flags |= TAF_CaptureCreature;
+    }
+    else if (source->class_id == TCls_Effect && !(flags & TAF_CaptureKnown))
+    {
+        // Pre-RC6 saved effects: use existing parent metadata only where it
+        // establishes provenance. An unknown source must not turn a trap into a capture.
+        if (source->shot_effect.parent_class_id == TCls_Creature)
+            flags |= TAF_CaptureCreature;
+        else if (source->shot_effect.parent_class_id == TCls_Shot)
+        {
+            flags |= capture_shot_policy(get_shot_model_stats(source->shot_effect.parent_model));
+            const struct Thing *parent = get_parent_thing(source);
+            if (thing_is_creature(parent) || (thing_exists(parent) && parent->class_id == TCls_Shot &&
+                (capture_source_flags(parent) & TAF_CaptureCreature)))
+                flags |= TAF_CaptureCreature;
+        }
+        else if (source->shot_effect.parent_class_id != TCls_Trap && thing_is_creature(get_parent_thing(source)))
+            flags |= TAF_CaptureCreature;
+    }
+    return flags | TAF_CaptureKnown;
+}
+
+void capture_set_source(struct Thing *target, uint32_t source_flags)
+{
+    if (thing_exists(target) && (target->class_id == TCls_Shot || target->class_id == TCls_Effect || target->class_id == TCls_EffectElem))
+        target->flags = (target->flags & ~TAF_CaptureSourceMask) | (source_flags & TAF_CaptureSourceMask) | TAF_CaptureKnown;
+}
+
+// A spell slot already stores an unsigned 8-bit caster level. The low nibble
+// is the original level (0..9); bits 4..6 retain capture provenance.
+// This keeps existing save structure sizes and offsets unchanged.
+_Static_assert(SPELL_MAX_LEVEL < 16, "Capture spell provenance must fit above the level nibble");
+_Static_assert(PLAYERS_COUNT <= 16, "Capture owner must fit in four bits");
+static CrtrExpLevel capture_encode_spell_level(CrtrExpLevel level, uint32_t source_flags)
+{
+    return (level & 0x0F) | ((source_flags & (TAF_CaptureCreature | TAF_CaptureNoStun | TAF_CaptureNoRebirth)) >> 17);
+}
+
+static uint32_t capture_decode_spell_source(CrtrExpLevel level)
+{
+    return TAF_CaptureKnown | (((uint32_t)level & 0x70) << 17);
+}
+
+uint32_t capture_spell_source_flags(const struct Thing *victim, SpellKind spell_idx)
+{
+    const struct CreatureControl *cctrl = creature_control_get_from_thing(victim);
+    const long slot = get_spell_slot(victim, spell_idx);
+    return slot < 0 ? TAF_CaptureKnown : capture_decode_spell_source(cctrl->casted_spells[slot].caster_level);
+}
+
+HitPoints apply_attributed_creature_damage(struct Thing *victim, HitPoints damage, PlayerNumber owner, uint32_t source_flags)
+{
+    const TbBool was_alive = victim->health >= 0;
+    HitPoints dealt = apply_damage_to_thing_and_display_health(victim, damage, owner);
+    if (was_alive && dealt > 0 && thing_is_creature(victim) && victim->health < 0 &&
+        (source_flags & TAF_CaptureCreature) && owner >= 0 && owner < PLAYERS_COUNT)
+    {
+        victim->flags = (victim->flags & ~TAF_CapturePendingMask) | TAF_CapturePending |
+            (source_flags & TAF_CaptureSourceMask) | ((uint32_t)owner << TAF_CaptureOwnerShift);
+    }
+    return dealt;
+}
+
+// Do not infer the owner of environmental damage from a stale battle record.
+// This fallback is exclusively for shots/effects with an explicit player.
+static TbBool valid_capture_shot_owner(PlayerNumber owner)
+{
+    return owner >= 0 && owner < PLAYERS_COUNT && owner != game.neutral_player_num &&
+        player_exists(get_player(owner));
+}
+
+static CrDeathFlags capture_death_policy(const struct Thing *victim, PlayerNumber owner, uint32_t source_flags, CrDeathFlags flags)
+{
+    if (source_flags & TAF_CaptureCreature)
+        flags |= CrDed_UseShotOwner;
+    else
+        flags |= CrDed_NoUnconscious;
+    if ((source_flags & TAF_CaptureNoStun) ||
+        (valid_capture_shot_owner(owner) && players_creatures_tolerate_each_other(owner, victim->owner) &&
+         !flag_is_set(game.conf.rules[owner].game.classic_bugs_flags, ClscBug_FriendlyFaint)))
+        flags |= CrDed_NoUnconscious;
+    if (source_flags & TAF_CaptureNoRebirth)
+        flags |= CrDed_NoRebirth;
+    return flags;
+}
+
 struct Thing *kill_creature(struct Thing *creatng, struct Thing *killertng, PlayerNumber killer_plyr_idx, CrDeathFlags flags)
 {
+    const uint32_t pending = creatng->flags & TAF_CapturePendingMask;
+    creatng->flags &= ~TAF_CapturePendingMask;
+    if ((pending & TAF_CapturePending) && creatng->health < 0 &&
+        thing_is_invalid(killertng) && killer_plyr_idx == -1 && flags == CrDed_Default)
+    {
+        killer_plyr_idx = (pending & TAF_CaptureOwnerMask) >> TAF_CaptureOwnerShift;
+        flags = capture_death_policy(creatng, killer_plyr_idx, pending, flags | CrDed_DiedInBattle);
+    }
+    const TbBool owned_shot = flag_is_set(flags, CrDed_UseShotOwner) && valid_capture_shot_owner(killer_plyr_idx);
+    // Non-creature direct sources (traps, dungeon hearts/keeper magic) kill.
+    if (!owned_shot && !thing_is_invalid(killertng) && !thing_is_creature(killertng))
+        flags |= CrDed_NoUnconscious;
     SYNCDBG(18, "Starting");
     TRACE_THING(creatng);
     force_any_creature_dragging_thing_to_drop_it(creatng);
@@ -3537,7 +3682,8 @@ struct Thing *kill_creature(struct Thing *creatng, struct Thing *killertng, Play
         anger_apply_anger_to_creature(killertng, crconf->annoy_win_battle, AngR_Other, 1);
     }
 
-    if (thing_is_invalid(killertng) || (killertng->owner == game.neutral_player_num) || (killer_plyr_idx == game.neutral_player_num) || dungeon_invalid(dungeon))
+    if ((!owned_shot && (thing_is_invalid(killertng) || (killertng->owner == game.neutral_player_num))) ||
+        (killer_plyr_idx == game.neutral_player_num) || dungeon_invalid(dungeon))
     {
         if (flag_is_set(flags, CrDed_NoEffects) && flag_is_set(creatng->alloc_flags, TAlF_IsControlled))
         {
@@ -3545,8 +3691,8 @@ struct Thing *kill_creature(struct Thing *creatng, struct Thing *killertng, Play
         }
         return cause_creature_death(creatng, flags);
     }
-    // Now we are sure that killertng and dungeon pointers are correct.
-    if (creatng->owner == killertng->owner)
+    // A surviving caster is optional for an explicitly attributed shot.
+    if (!thing_is_invalid(killertng) && creatng->owner == killertng->owner)
     {
         if ((get_creature_model_flags(creatng) & CMF_IsDiptera) && (get_creature_model_flags(killertng) & CMF_IsArachnid))
         {
@@ -3560,12 +3706,13 @@ struct Thing *kill_creature(struct Thing *creatng, struct Thing *killertng, Play
             output_message_far_from_thing(creatng, SMsg_BattleDeath, MESSAGE_DURATION_BATTLE);
         }
     }
-    else if (is_my_player_number(killertng->owner))
+    else if (is_my_player_number(owned_shot ? killer_plyr_idx : killertng->owner))
     {
         output_message_far_from_thing(creatng, SMsg_BattleWon, MESSAGE_DURATION_BATTLE);
     }
     SYNCDBG(18, "Almost finished");
-    if (!creature_can_be_set_unconscious(creatng, killertng, flags))
+    const PlayerNumber capturing_player = owned_shot ? killer_plyr_idx : killertng->owner;
+    if (!creature_can_be_set_unconscious(creatng, capturing_player, flags))
     {
         if (!flag_is_set(flags, CrDed_NoEffects))
         {
@@ -3583,6 +3730,45 @@ struct Thing *kill_creature(struct Thing *creatng, struct Thing *killertng, Play
     make_creature_unconscious(creatng);
     creatng->health = 1;
     return INVALID_THING;
+}
+
+// Central entry for lethal hits by a shot or its area effect. Keep shot
+// ownership and the actual caster separate: the latter may have disappeared.
+void kill_creature_from_shot(struct Thing *victim, struct Thing *caster, PlayerNumber owner,
+    const struct ShotConfigStats *shotst, uint32_t source_flags, CrDeathFlags flags)
+{
+    if (!thing_exists(caster) || caster->owner != owner)
+        caster = INVALID_THING;
+    source_flags |= capture_shot_policy(shotst);
+    flags = capture_death_policy(victim, owner, source_flags, flags);
+
+    // Only log unsuccessful captures of hostile creatures with imprisonment on.
+    // Snapshot IDs before the victim can be deleted or reborn.
+    const TbBool trace = (source_flags & TAF_CaptureCreature) && valid_capture_shot_owner(owner) && players_are_enemies(owner, victim->owner) &&
+        player_creature_tends_to(owner, CrTend_Imprison);
+    const ThingIndex victim_idx = victim->index;
+    const ThingModel victim_model = victim->model;
+    const GameTurn victim_turn = victim->creation_turn;
+    const PlayerNumber victim_owner = victim->owner;
+    const ThingIndex caster_idx = thing_is_invalid(caster) ? 0 : caster->index;
+    const TbBool prison = trace && player_has_room_of_role(owner, RoRoF_Prison);
+    const TbBool no_imprisonment = trace && flag_is_set(get_creature_model_flags(victim), CMF_NoImprisonment);
+    kill_creature(victim, caster, owner, flags);
+    if (trace)
+    {
+        const struct Thing *after = thing_get(victim_idx);
+        if (!thing_exists(after) || !thing_is_creature(after) || after->creation_turn != victim_turn ||
+            !creature_is_being_unconscious(after))
+        {
+            SYNCLOG("Capture not achieved: victim=%s index=%d owner=%d shot=%s attacker=%d caster=%d prison=%d flags=0x%x no_imprisonment=%d stun_evil=%d stun_good=%d stun_without_prison=%d",
+                creature_code_name(victim_model), (int)victim_idx, (int)victim_owner, shotst->code_name,
+                (int)owner, (int)caster_idx, (int)prison, (unsigned int)flags,
+                (int)no_imprisonment,
+                (int)game.conf.rules[victim_owner].creature.stun_enemy_chance_evil,
+                (int)game.conf.rules[victim_owner].creature.stun_enemy_chance_good,
+                (int)game.conf.rules[victim_owner].creature.stun_without_prison_chance);
+        }
+    }
 }
 
 void process_creature_standing_on_corpses_at(struct Thing *creatng, struct Coord3d *pos)
@@ -3870,6 +4056,7 @@ void thing_fire_shot(struct Thing *firing, struct Thing *target, ThingModel shot
         shotng->health = shotst->health;
         shotng->shot.damage = damage;
         shotng->parent_idx = firing->index;
+        capture_set_source(shotng, capture_source_flags(firing));
         break;
     case ShFL_Breathe:
         if ((thing_is_invalid(target)) || (get_2d_distance(&firing->mappos, &pos2) > shotst->max_range))
@@ -3878,10 +4065,11 @@ void thing_fire_shot(struct Thing *firing, struct Thing *target, ThingModel shot
         if (thing_is_invalid(shotng))
           return;
 
+        shotng->parent_idx = firing->index;
+        capture_set_source(shotng, capture_source_flags(firing));
         draw_flame_breath(&pos1, &pos2, shotst->effect_spacing, shotst->effect_amount,shotst->effect_id, shotng->index);
         shotng->health = shotst->health;
         shotng->shot.damage = damage;
-        shotng->parent_idx = firing->index;
         break;
     case ShFL_Hail:
     {
@@ -3913,6 +4101,7 @@ void thing_fire_shot(struct Thing *firing, struct Thing *target, ThingModel shot
             shotng->shot.damage = damage;
             shotng->health = shotst->health;
             shotng->parent_idx = firing->index;
+            capture_set_source(shotng, capture_source_flags(firing));
             shotng->shot.target_idx = target_idx;
         }
         break;
@@ -3952,6 +4141,7 @@ void thing_fire_shot(struct Thing *firing, struct Thing *target, ThingModel shot
         shotng->shot.damage = damage;
         shotng->health = shotst->health;
         shotng->parent_idx = firing->index;
+        capture_set_source(shotng, capture_source_flags(firing));
         shotng->shot.target_idx = target_idx;
         shotng->shot.dexterity = dexterity;
         if (shotst->fire_logic == ShFL_Lizard)
@@ -6544,9 +6734,23 @@ TngUpdateRet update_creature(struct Thing *thing)
     // collision/repositioning in move_creature handles solid terrain.
     if (thing->health < 0)
     {
+        const uint32_t pending = thing->flags & TAF_CapturePendingMask;
+        const PlayerNumber attacker = (pending & TAF_CaptureOwnerMask) >> TAF_CaptureOwnerShift;
+        const TbBool trace = (pending & TAF_CapturePending) && valid_capture_shot_owner(attacker) &&
+            players_are_enemies(attacker, thing->owner) && player_creature_tends_to(attacker, CrTend_Imprison);
+        const ThingIndex victim_idx = thing->index;
+        const ThingModel victim_model = thing->model;
+        const PlayerNumber victim_owner = thing->owner;
         kill_creature(thing, INVALID_THING, -1, CrDed_Default);
+        // Deferred creature damage can result in capture, not deletion.
+        if (thing_exists(thing) && creature_is_being_unconscious(thing))
+            return TUFRet_Modified;
+        if (trace)
+            SYNCLOG("Capture not achieved: deferred creature damage victim model=%d index=%d owner=%d attacker=%d source_flags=0x%x",
+                (int)victim_model, (int)victim_idx, (int)victim_owner, (int)attacker, (unsigned int)pending);
         return TUFRet_Deleted;
     }
+    thing->flags &= ~TAF_CapturePendingMask;
     struct CreatureControl* cctrl = creature_control_get_from_thing(thing);
     if (creature_control_invalid(cctrl))
     {

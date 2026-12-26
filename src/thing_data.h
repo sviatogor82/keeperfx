@@ -332,6 +332,18 @@ enum ThingAddFlags //named this way because they were part of the ThingAdd struc
 {
     TAF_ROTATED_SHIFT = 16,
     TAF_ROTATED_MASK = 0x070000,
+    // Origin of damaging shots/effects. Stored at creation, not reconstructed
+    // from a battle opponent or a potentially recycled parent index.
+    TAF_CaptureKnown = 0x00100000,
+    TAF_CaptureCreature = 0x00200000,
+    TAF_CaptureNoStun = 0x00400000,
+    TAF_CaptureNoRebirth = 0x00800000,
+    TAF_CaptureSourceMask = 0x00F00000,
+    // On creatures only: attribution of a deferred lethal damage event.
+    TAF_CapturePending = 0x01000000,
+    TAF_CaptureOwnerShift = 25,
+    TAF_CaptureOwnerMask = 0x1E000000,
+    TAF_CapturePendingMask = 0x1FF00000,
 };
 
 #pragma pack()

@@ -959,6 +959,8 @@ TbBool apply_health_to_thing(struct Thing *thing, HitPoints amount)
         if (new_health >= cctrl->max_health)
             new_health = cctrl->max_health;
         thing->health = new_health;
+        if (new_health >= 0 && thing_is_creature(thing))
+            thing->flags &= ~TAF_CapturePendingMask;
         return true;
     }
     return false;
@@ -1141,6 +1143,7 @@ HitPoints apply_damage_to_thing(struct Thing *thing, HitPoints dmg, PlayerNumber
     switch (thing->class_id)
     {
     case TCls_Creature:
+        thing->flags &= ~TAF_CapturePendingMask;
         cdamage = apply_damage_to_creature(thing, dmg);
         if (thing->health < 0)
         {
