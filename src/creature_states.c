@@ -1066,7 +1066,7 @@ long setup_head_for_room(struct Thing *creatng, struct Room *room, unsigned char
 {
     TRACE_THING(creatng);
     struct Coord3d pos;
-    if (!find_random_valid_position_for_thing_in_room(creatng, room, &pos))
+    if (find_reachable_room_position(creatng, room, flags, RoArC_ANY, INT32_MAX, &pos) < 0)
         return false;
     return setup_person_move_to_coord(creatng, &pos, flags);
 }
@@ -1081,9 +1081,7 @@ TbBool attempt_to_destroy_enemy_room(struct Thing *thing, MapSubtlCoord stl_x, M
         return false;
     if (room_cannot_vandalise(room->kind))
         return false;
-    if (!find_first_valid_position_for_thing_anywhere_in_room(thing, room, &pos))
-        return false;
-    if (!creature_can_navigate_to_with_storage(thing, &pos, NavRtF_Default))
+    if (find_reachable_room_position(thing, room, NavRtF_Default, RoArC_ANY, INT32_MAX, &pos) < 0)
         return false;
 
     if (!setup_head_for_room(thing, room, NavRtF_Default))
@@ -3476,7 +3474,7 @@ short creature_wants_salary(struct Thing *creatng)
     {
         if (navtype == NavRtF_NoOwner)
         {
-            if (find_random_valid_position_for_thing_in_room(creatng, room, &pos))
+            if (find_reachable_room_position(creatng, room, NavRtF_NoOwner, RoArC_ANY, INT32_MAX, &pos) >= 0)
             {
                 if (setup_person_move_to_coord(creatng, &pos, NavRtF_NoOwner))
                 {
@@ -5140,7 +5138,7 @@ long process_creature_needs_to_heal_critical(struct Thing *creatng)
 long creature_setup_head_for_treasure_room_door(struct Thing *creatng, struct Room *room)
 {
     struct Coord3d pos;
-    if (find_random_valid_position_for_thing_in_room(creatng, room, &pos))
+    if (find_reachable_room_position(creatng, room, NavRtF_NoOwner, RoArC_ANY, INT32_MAX, &pos) >= 0)
     {
         if (setup_person_move_to_position(creatng, pos.x.stl.num, pos.y.stl.num, NavRtF_NoOwner))
         {
@@ -5259,7 +5257,7 @@ long process_creature_needs_to_eat(struct Thing *creatng, const struct CreatureM
     {
         cctrl->garden_eat_check_turn = get_gameturn();
         // No food in nearest room, try to find another room
-        nroom = find_random_room_of_role_for_thing(creatng, creatng->owner, RoRoF_FoodStorage, 0);
+        nroom = find_nearest_room_of_role_for_thing(creatng, creatng->owner, RoRoF_FoodStorage, NavRtF_Default);
         if (room_is_invalid(nroom))
         {
             // There seem to be a correct room, but we can't reach it

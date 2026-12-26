@@ -235,28 +235,22 @@ struct Room * find_next_navigable_room_for_thing_with_capacity_and_closer_than(s
         }
         i = room->next_of_owner;
         // Per-room code
-        // Compute simplified distance - without use of mul or div
-        long distance = grid_distance(thing->mappos.x.stl.num, thing->mappos.y.stl.num, room->central_stl_x, room->central_stl_y);
-        if ((*neardistance > distance) && (room->used_capacity >= used))
+        if (room->used_capacity >= used)
         {
-            struct Coord3d pos;
-            if (find_first_valid_position_for_thing_anywhere_in_room(thing, room, &pos))
+            long distance = -1;
+            if (thing_is_creature(thing))
+                distance = find_reachable_room_position(thing, room, nav_flags, RoArC_ANY, *neardistance, NULL);
+            else
             {
-                TbBool is_connected;
-                switch (thing->class_id)
-                {
-                case TCls_Creature:
-                    is_connected = creature_can_navigate_to(thing, &pos, nav_flags);
-                    break;
-                default:
-                    is_connected = navigation_points_connected(&thing->mappos, &pos);
-                    break;
-                }
-                if (is_connected)
-                {
-                    *neardistance = distance;
-                    return room;
-                }
+                struct Coord3d pos;
+                long geometric = grid_distance(thing->mappos.x.stl.num, thing->mappos.y.stl.num, room->central_stl_x, room->central_stl_y);
+                if (geometric < *neardistance && find_first_valid_position_for_thing_anywhere_in_room(thing, room, &pos) && navigation_points_connected(&thing->mappos, &pos))
+                    distance = geometric;
+            }
+            if (distance >= 0 && distance < *neardistance)
+            {
+                *neardistance = distance;
+                return room;
             }
         }
         // Per-room code ends
@@ -347,7 +341,9 @@ struct Room *find_any_navigable_room_for_thing_closer_than(struct Thing *thing, 
 {
     struct Dungeon* dungeon = get_dungeon(owner);
     SYNCDBG(18,"Searching for %s navigable by %s index %d",room_role_code_name(rrole),thing_model_name(thing),(int)thing->index);
-    int32_t neardistance = max_distance;
+    int32_t neardistance = thing_is_creature(thing) ? max_distance * COORD_PER_STL : max_distance;
+    if (thing_is_creature(thing))
+        return find_nearest_navigable_room_for_thing_with_capacity_and_closer_than(thing, owner, rrole, nav_flags, 0, &neardistance);
     struct Room* nearoom = INVALID_ROOM;
 
     for (RoomKind rkind = 0; rkind < game.conf.slab_conf.room_types_count; rkind++)

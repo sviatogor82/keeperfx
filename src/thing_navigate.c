@@ -428,6 +428,29 @@ TbBool terrain_toxic_for_creature_at_position(const struct Thing *creatng, MapSu
  * @return
  * @see ariadne_prepare_creature_route_to_target() does the same thing but writes resulting route into Ariadne struct.
  */
+long creature_route_length_f(const struct Thing *thing, const struct Coord3d *srcpos,
+    const struct Coord3d *dstpos, NaviRouteFlags flags, const char *func_name)
+{
+    return ariadne_creature_route_length_f(thing, srcpos, dstpos, flags, func_name);
+}
+
+TbBool creature_can_automatically_teleport_to(const struct Thing *thing, const struct Coord3d *dstpos)
+{
+    // Casting stores subtile coordinates; validate the same landing point now.
+    struct Coord3d pos = *dstpos;
+    pos.x.val = subtile_coord_center(pos.x.stl.num);
+    pos.y.val = subtile_coord_center(pos.y.stl.num);
+    if (pos.x.stl.num > game.map_subtiles_x || pos.y.stl.num > game.map_subtiles_y)
+        return false;
+    pos.z.val = get_floor_height_at(&pos);
+    if (thing_in_wall_at(thing, &pos))
+        return false;
+    if (!is_hero_thing(thing) && !is_neutral_thing(thing) &&
+        !subtile_revealed(pos.x.stl.num, pos.y.stl.num, thing->owner))
+        return false;
+    return creature_route_length(thing, &thing->mappos, &pos, NavRtF_Physical) >= 0;
+}
+
 TbBool creature_can_navigate_to_f(const struct Thing *thing, struct Coord3d *dstpos, NaviRouteFlags flags, const char *func_name)
 {
     long waypoints_num = ariadne_count_waypoints_on_creature_route_to_target_f(thing, &thing->mappos, dstpos, flags, func_name);
@@ -611,6 +634,41 @@ long creature_move_to(struct Thing *creatng, struct Coord3d *pos, MoveSpeed spee
     return creature_move_to_using_gates(creatng, pos, speed, -2, flags, backward);
 }
 
+struct FailedTeleportQuery {
+    uint32_t revision, turn;
+    int32_t creation_turn;
+    MapSubtlCoord sx, sy, dx, dy;
+    PlayerNumber owner;
+    unsigned char size;
+    TbBool lava;
+    TbBool valid;
+};
+static struct FailedTeleportQuery failed_teleport_queries[THINGS_COUNT];
+
+static TbBool try_automatic_teleport_destination(struct Thing *thing, const struct Coord3d *pos)
+{
+    if (thing->index <= 0 || thing->index >= THINGS_COUNT)
+        return creature_can_automatically_teleport_to(thing, pos);
+    struct FailedTeleportQuery *entry = &failed_teleport_queries[thing->index];
+    uint32_t turn = get_gameturn(), revision = ariadne_route_query_revision();
+    unsigned char size = thing_nav_block_sizexy(thing);
+    TbBool lava = creature_can_travel_over_lava(thing);
+    if (entry->valid && entry->revision == revision && entry->creation_turn == thing->creation_turn &&
+        turn >= entry->turn && turn - entry->turn < 8 && entry->owner == thing->owner &&
+        entry->sx == thing->mappos.x.stl.num && entry->sy == thing->mappos.y.stl.num &&
+        entry->dx == pos->x.stl.num && entry->dy == pos->y.stl.num && entry->size == size && entry->lava == lava)
+        return false;
+    if (creature_can_automatically_teleport_to(thing, pos))
+    {
+        entry->valid = false;
+        return true;
+    }
+    *entry = (struct FailedTeleportQuery){revision, turn, thing->creation_turn,
+        thing->mappos.x.stl.num, thing->mappos.y.stl.num, pos->x.stl.num, pos->y.stl.num,
+        thing->owner, size, lava, true};
+    return false;
+}
+
 TbBool creature_move_to_using_teleport(struct Thing *thing, struct Coord3d *pos, long walk_speed)
 {
     struct CreatureControl* cctrl = creature_control_get_from_thing(thing);
@@ -618,20 +676,14 @@ TbBool creature_move_to_using_teleport(struct Thing *thing, struct Coord3d *pos,
      && creature_instance_has_reset(thing, CrInst_TELEPORT)
      && (cctrl->instance_id == CrInst_NULL))
     {
-        // Creature can only be teleported to a revealed location
-        short destination_valid = true;
-        if (!is_hero_thing(thing) && !is_neutral_thing(thing)) {
-            destination_valid = subtile_revealed(pos->x.stl.num, pos->y.stl.num, thing->owner);
+        // Preserve the original minimum-distance and visibility requirements,
+        // then require a physical route independently of combat routing flags.
+        if (get_chessboard_distance(&thing->mappos, pos) > COORD_PER_STL*game.conf.rules[thing->owner].magic.min_distance_for_teleport &&
+            try_automatic_teleport_destination(thing, pos))
+        {
+            set_creature_instance(thing, CrInst_TELEPORT, 0, pos);
+            return true;
         }
-        if (destination_valid)
-         {
-             // Use teleport only over large enough distances
-             if (get_chessboard_distance(&thing->mappos, pos) > COORD_PER_STL*game.conf.rules[thing->owner].magic.min_distance_for_teleport)
-             {
-                 set_creature_instance(thing, CrInst_TELEPORT, 0, pos);
-                 return true;
-             }
-         }
     }
     return false;
 }

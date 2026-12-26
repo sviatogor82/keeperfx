@@ -43,6 +43,8 @@
 #include "map_blocks.h"
 #include "map_utils.h"
 #include "ariadne_wallhug.h"
+#include "ariadne.h"
+#include "ariadne_tringls.h"
 #include "config_terrain.h"
 #include "config_effects.h"
 #include "creature_states.h"
@@ -1695,6 +1697,8 @@ struct Room *find_room_of_role_for_thing_with_used_capacity(const struct Thing *
     SYNCDBG(18,"Starting");
     struct Dungeon* dungeon = get_dungeon(plyr_idx);
     unsigned long k = 0;
+    long best = INT32_MAX;
+    struct Room *best_room = INVALID_ROOM;
     for (RoomKind rkind = 0; rkind < game.conf.slab_conf.room_types_count; rkind++)
     {
         if(!room_role_matches(rkind,rrole))
@@ -1712,17 +1716,17 @@ struct Room *find_room_of_role_for_thing_with_used_capacity(const struct Thing *
             }
             i = room->next_of_owner;
             // Per-room code
-            struct Coord3d pos;
-            if ((room->used_capacity >= min_used_cap) && find_first_valid_position_for_thing_anywhere_in_room(creatng, room, &pos))
+            if (room->used_capacity >= min_used_cap)
             {
                 if (thing_is_creature(creatng))
                 {
-                    if (creature_can_navigate_to(creatng, &pos, nav_flags)) {
-                        return room;
-                    }
-                } else
+                    long distance = find_reachable_room_position(creatng, room, nav_flags, RoArC_ANY, best, NULL);
+                    if (distance >= 0) { best = distance; best_room = room; }
+                }
+                else
                 {
-                    return room;
+                    struct Coord3d pos;
+                    if (find_first_valid_position_for_thing_anywhere_in_room(creatng, room, &pos)) return room;
                 }
             }
             // Per-room code ends
@@ -1735,7 +1739,7 @@ struct Room *find_room_of_role_for_thing_with_used_capacity(const struct Thing *
         }
     }
 
-    return INVALID_ROOM;
+    return best_room;
 }
 
 /**
@@ -1949,6 +1953,136 @@ TbBool find_first_valid_position_for_thing_anywhere_in_room(const struct Thing *
     return false;
 }
 
+// Temporary scratch, used synchronously by the single-threaded game loop.
+// A mesh triangle is convex; one nearest valid candidate per triangle avoids
+// a complete path search for each of the nine subtiles of every room slab.
+struct RoomRouteCandidate {
+    struct Coord3d pos;
+    long triangle;
+    long bound;
+    long direct;
+};
+static struct RoomRouteCandidate room_route_candidates[TRIANLGLES_COUNT];
+static int32_t room_route_slots[TRIANLGLES_COUNT]; // 0 = unused, else slot + 1
+
+static int compare_room_route_candidates(const void *pa, const void *pb)
+{
+    const struct RoomRouteCandidate *a = pa, *b = pb;
+    if (a->bound != b->bound) return a->bound < b->bound ? -1 : 1;
+    if (a->direct != b->direct) return a->direct < b->direct ? -1 : 1;
+    return (a->triangle > b->triangle) - (a->triangle < b->triangle);
+}
+
+long find_reachable_room_position(const struct Thing *thing, const struct Room *room,
+    unsigned char nav_flags, unsigned char room_area, long max_distance, struct Coord3d *pos)
+{
+    if (room_is_invalid(room) || !thing_is_creature(thing) || max_distance <= 0)
+        return -1;
+    if (room->slabs_count == 0)
+    {
+        ERRORLOG("Number of slabs for %s index %d is zero", room_code_name(room->kind), (int)room->index);
+        return -1;
+    }
+    if (nav_flags == NavRtF_Default && room->owner == thing->owner)
+        nav_flags = NavRtF_Physical;
+    const long radius = subtile_coord(thing_nav_block_sizexy(thing), 0) / 2;
+    const struct Coord3d *src = &thing->mappos;
+    long count = 0;
+    unsigned long slab = room->slabs_list;
+    unsigned long visited = 0;
+    while (slab != 0 && visited++ < room->slabs_count)
+    {
+        MapSlabCoord sx = slb_num_decode_x(slab), sy = slb_num_decode_y(slab);
+        slab = get_next_slab_number_in_room(slab);
+        if ((room_area == RoArC_BORDER && !slab_is_area_outer_border(sx, sy)) ||
+            (room_area == RoArC_CENTER && !slab_is_area_inner_fill(sx, sy)))
+            continue;
+        for (int dy = 0; dy < 3; dy++)
+        for (int dx = 0; dx < 3; dx++)
+        {
+            MapSubtlCoord x = slab_subtile(sx, dx), y = slab_subtile(sy, dy);
+            struct Coord3d p;
+            p.x.val = subtile_coord_center(x);
+            p.y.val = subtile_coord_center(y);
+            long ax = labs((long)p.x.val - src->x.val), ay = labs((long)p.y.val - src->y.val);
+            long bound = max(ax, ay);
+            if (bound >= max_distance) continue;
+            struct Map *mapblk = get_map_block_at(x, y);
+            if ((mapblk->flags & (SlbAtFlg_Blocking | SlbAtFlg_IsDoor)) ||
+                get_navigation_map_floor_height(x, y) >= 4 ||
+                terrain_toxic_for_creature_at_position(thing, x, y) ||
+                subtile_has_sacrificial_on_top(x, y))
+                continue;
+            p.z.val = src->z.val;
+            p.z.val = get_thing_height_at_with_radius(thing, &p, radius);
+            if (thing_in_wall_at_with_radius(thing, &p, radius) || thing_in_wall_at(thing, &p)) continue;
+            long tri = ariadne_position_triangle(&p);
+            if (tri < 0 || tri >= TRIANLGLES_COUNT) continue;
+            long direct = max(bound, LbDiagonalLength(ax, ay));
+            int32_t slot = room_route_slots[tri] - 1;
+            if (slot < 0)
+            {
+                slot = count++;
+                room_route_slots[tri] = slot + 1;
+            }
+            else if (room_route_candidates[slot].direct <= direct)
+                continue;
+            room_route_candidates[slot] = (struct RoomRouteCandidate){p, tri, bound, direct};
+        }
+    }
+    if (slab != 0)
+        ERRORLOG("Infinite loop detected when sweeping room slabs");
+    for (long i = 0; i < count; i++)
+        room_route_slots[room_route_candidates[i].triangle] = 0;
+    qsort(room_route_candidates, count, sizeof(room_route_candidates[0]), compare_room_route_candidates);
+    long best = max_distance;
+    for (long i = 0; i < count; i++)
+    {
+        const struct RoomRouteCandidate *candidate = &room_route_candidates[i];
+        if (candidate->bound >= best) break;
+        long length = creature_route_length(thing, src, &candidate->pos, nav_flags);
+        if (length >= 0 && length < best)
+        {
+            best = length;
+            if (pos != NULL) *pos = candidate->pos;
+        }
+    }
+    return best < max_distance ? best : -1;
+}
+
+static TbBool room_has_reachable_position(const struct Thing *thing, struct Room *room, unsigned char nav_flags)
+{
+    if (thing_is_creature(thing))
+        return find_reachable_room_position(thing, room, nav_flags, RoArC_ANY, INT32_MAX, NULL) >= 0;
+    struct Coord3d pos;
+    return find_first_valid_position_for_thing_anywhere_in_room(thing, room, &pos);
+}
+
+// Physical job movement only; AI hand/drop selection retains its original
+// attractiveness/geometry logic and does not use this function.
+struct Room *find_nearest_room_for_creature_job_area(struct Thing *thing, PlayerNumber owner,
+    RoomRole rrole, long spare, unsigned char room_area)
+{
+    struct Dungeon *dungeon = get_dungeon(owner);
+    struct Room *best_room = INVALID_ROOM;
+    long best = INT32_MAX;
+    for (RoomKind kind = 0; kind < game.conf.slab_conf.room_types_count; kind++)
+    {
+        if (!room_role_matches(kind, rrole)) continue;
+        long idx = dungeon->room_list_start[kind];
+        for (long k = 0; idx != 0 && k < ROOMS_COUNT; k++)
+        {
+            struct Room *room = room_get(idx);
+            if (room_is_invalid(room)) { ERRORLOG("Jump to invalid room detected"); break; }
+            idx = room->next_of_owner;
+            if (spare > 0 && room->used_capacity + spare > room->total_capacity) continue;
+            long distance = find_reachable_room_position(thing, room, NavRtF_Default, room_area, best, NULL);
+            if (distance >= 0) { best = distance; best_room = room; }
+        }
+    }
+    return best_room;
+}
+
 struct Room *find_nearest_room_of_role_for_thing_with_spare_capacity(struct Thing *thing, signed char owner, RoomRole rrole, unsigned char nav_flags, long spare)
 {
     SYNCDBG(18,"Searching for %s with capacity for %s index %d",room_role_code_name(rrole),thing_model_name(thing),(int)thing->index);
@@ -1972,20 +2106,19 @@ struct Room *find_nearest_room_of_role_for_thing_with_spare_capacity(struct Thin
                 }
                 i = room->next_of_owner;
                 // Per-room code
-                // Compute simplified distance - without use of mul or div
-                long distance = grid_distance(thing->mappos.x.stl.num, thing->mappos.y.stl.num, room->central_stl_x, room->central_stl_y);
-                if ((neardistance > distance) && (room->used_capacity + spare <= room->total_capacity))
+                if (room->used_capacity + spare <= room->total_capacity)
                 {
-                    struct Coord3d pos;
-                    if (find_first_valid_position_for_thing_anywhere_in_room(thing, room, &pos))
+                    long distance = -1;
+                    if (thing_is_creature(thing))
+                        distance = find_reachable_room_position(thing, room, nav_flags, RoArC_ANY, neardistance, NULL);
+                    else
                     {
-                        if ((thing->class_id != TCls_Creature)
-                        || creature_can_navigate_to(thing, &pos, nav_flags))
-                        {
-                            neardistance = distance;
-                            nearoom = room;
-                        }
+                        struct Coord3d pos;
+                        long geometric = grid_distance(thing->mappos.x.stl.num, thing->mappos.y.stl.num, room->central_stl_x, room->central_stl_y);
+                        if (geometric < neardistance && find_first_valid_position_for_thing_anywhere_in_room(thing, room, &pos))
+                            distance = geometric;
                     }
+                    if (distance >= 0 && distance < neardistance) { neardistance = distance; nearoom = room; }
                 }
                 // Per-room code ends
                 k++;
@@ -2031,12 +2164,9 @@ static long count_rooms_with_used_capacity_creature_can_navigate_to(struct Thing
                 i = room->next_of_owner;
                 // Per-room code
                 struct Coord3d pos;
-                if (find_first_valid_position_for_thing_anywhere_in_room(thing, room, &pos) && (room->used_capacity > 0))
+                if ((room->used_capacity > 0) && find_reachable_room_position(thing, room, nav_flags, RoArC_ANY, INT32_MAX, &pos) >= 0)
                 {
-                    if (creature_can_navigate_to(thing, &pos, nav_flags))
-                    {
-                        count++;
-                    }
+                    count++;
                 }
                 // Per-room code ends
                 k++;
@@ -2078,13 +2208,8 @@ struct Room* find_room_of_kind_creature_can_navigate_to(struct Thing* thing, Pla
         i = room->next_of_owner;
         // Per-room code
         struct Coord3d pos;
-        if (find_first_valid_position_for_thing_anywhere_in_room(thing, room, &pos))
-        {
-            if (creature_can_navigate_to(thing, &pos, nav_flags))
-            {
-                return room;
-            }
-        }
+        if (find_reachable_room_position(thing, room, nav_flags, RoArC_ANY, INT32_MAX, &pos) >= 0)
+            return room;
         // Per-room code ends
         k++;
         if (k > ROOMS_COUNT)
@@ -2125,15 +2250,12 @@ struct Room *find_nth_room_with_used_capacity_creature_can_navigate_to(struct Th
                 i = room->next_of_owner;
                 // Per-room code
                 struct Coord3d pos;
-                if (find_first_valid_position_for_thing_anywhere_in_room(thing, room, &pos) && (room->used_capacity > 0))
+                if ((room->used_capacity > 0) && find_reachable_room_position(thing, room, nav_flags, RoArC_ANY, INT32_MAX, &pos) >= 0)
                 {
-                    if (creature_can_navigate_to(thing, &pos, nav_flags))
-                    {
-                        if (n > 0) {
-                            n--;
-                        } else {
-                            return room;
-                        }
+                    if (n > 0) {
+                        n--;
+                    } else {
+                        return room;
                     }
                 }
                 // Per-room code ends
@@ -2364,13 +2486,9 @@ long count_rooms_for_thing(struct Thing *thing, PlayerNumber owner, RoomKind rki
         }
         i = room->next_of_owner;
         // Per-room code
-        struct Coord3d pos;
-        if (find_first_valid_position_for_thing_anywhere_in_room(thing, room, &pos))
+        if (room_has_reachable_position(thing, room, nav_flags))
         {
-            if (!thing_is_creature(thing) || creature_can_navigate_to(thing, &pos, nav_flags))
-            {
-                count++;
-            }
+            count++;
         }
         // Per-room code ends
         k++;
@@ -2450,16 +2568,12 @@ struct Room *find_nth_room_of_role_for_thing(struct Thing *thing, PlayerNumber o
                 }
                 i = room->next_of_owner;
                 // Per-room code
-                struct Coord3d pos;
-                if (find_first_valid_position_for_thing_anywhere_in_room(thing, room, &pos))
+                if (room_has_reachable_position(thing, room, nav_flags))
                 {
-                    if (!thing_is_creature(thing) || creature_can_navigate_to(thing, &pos, nav_flags))
-                    {
-                        if (n > 0) {
-                            n--;
-                        } else {
-                            return room;
-                        }
+                    if (n > 0) {
+                        n--;
+                    } else {
+                        return room;
                     }
                 }
                 // Per-room code ends
@@ -2517,13 +2631,9 @@ static long count_rooms_of_role_for_thing_with_spare_room_item_capacity(struct T
             }
             i = room->next_of_owner;
             // Per-room code
-            struct Coord3d pos;
-            if (find_first_valid_position_for_thing_anywhere_in_room(thing, room, &pos) && (room->total_capacity > room->capacity_used_for_storage))
+            if (room->total_capacity > room->capacity_used_for_storage && room_has_reachable_position(thing, room, nav_flags))
             {
-                if (!thing_is_creature(thing) || creature_can_navigate_to(thing, &pos, nav_flags))
-                {
-                    count++;
-                }
+                count++;
             }
             // Per-room code ends
             k++;
@@ -2568,16 +2678,12 @@ static struct Room *find_nth_room_of_role_for_thing_with_spare_room_item_capacit
             }
             i = room->next_of_owner;
             // Per-room code
-            struct Coord3d pos;
-            if (find_first_valid_position_for_thing_anywhere_in_room(thing, room, &pos) && (room->total_capacity > room->capacity_used_for_storage))
+            if (room->total_capacity > room->capacity_used_for_storage && room_has_reachable_position(thing, room, nav_flags))
             {
-                if (!thing_is_creature(thing) || creature_can_navigate_to(thing, &pos, nav_flags))
-                {
-                    if (n > 0) {
-                        n--;
-                    } else {
-                        return room;
-                    }
+                if (n > 0) {
+                    n--;
+                } else {
+                    return room;
                 }
             }
             // Per-room code ends
@@ -3342,18 +3448,19 @@ struct Room *find_nearest_room_of_role_for_thing_with_spare_item_capacity(struct
                 }
                 i = room->next_of_owner;
                 // Per-room code
-                long dist = grid_distance(thing->mappos.x.stl.num, thing->mappos.y.stl.num, room->central_stl_x, room->central_stl_y);
-                if ((dist < retdist) && (room->total_capacity > room->capacity_used_for_storage))
+                if (room->total_capacity > room->capacity_used_for_storage)
                 {
-                    struct Coord3d pos;
-                    if (find_first_valid_position_for_thing_anywhere_in_room(thing, room, &pos))
+                    long dist = -1;
+                    if (thing_is_creature(thing))
+                        dist = find_reachable_room_position(thing, room, nav_flags, RoArC_ANY, retdist, NULL);
+                    else
                     {
-                        if (!thing_is_creature(thing) || creature_can_navigate_to(thing, &pos, nav_flags))
-                        {
-                            retdist = dist;
-                            retroom = room;
-                        }
+                        struct Coord3d pos;
+                        long geometric = grid_distance(thing->mappos.x.stl.num, thing->mappos.y.stl.num, room->central_stl_x, room->central_stl_y);
+                        if (geometric < retdist && find_first_valid_position_for_thing_anywhere_in_room(thing, room, &pos))
+                            dist = geometric;
                     }
+                    if (dist >= 0 && dist < retdist) { retdist = dist; retroom = room; }
                 }
                 // Per-room code ends
                 k++;

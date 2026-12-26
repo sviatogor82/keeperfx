@@ -59,6 +59,14 @@ static long tri_initialised;
 static unsigned long edgelen_initialised;
 static uint32_t RadiusEdgeFit[EDGEOR_COUNT][EDGEFIT_LEN];
 static NavRules nav_rulesA2B;
+// High bits unused by the original NavColour. Mark door triangles separately
+// from floor triangles; alternating adjacent slabs prevents merging two doors.
+#define NAVMAP_PHYSICAL_DOOR 0x4000u
+#define NAVMAP_DOOR_PARITY   0x8000u
+static const struct Thing *physical_route_creature;
+static uint32_t route_query_revision;
+uint32_t ariadne_route_query_revision(void) { return route_query_revision; }
+
 static struct WayPoints wayPoints;
 static uint32_t *EdgeFit;
 static struct Pathway ap_GPathway;
@@ -302,7 +310,7 @@ void init_navigation_map(void)
 
 static PlayerBitFlags get_navtree_owner_flags(NavColour treeI)
 {
-    return treeI >> NAVMAP_OWNERSELECT_BIT;
+    return (treeI & NAVMAP_OWNERSELECT_MASK) >> NAVMAP_OWNERSELECT_BIT;
 }
 
 long navigation_rule_normal(NavColour treeA, NavColour treeB)
@@ -323,8 +331,40 @@ long navigation_rule_normal(NavColour treeA, NavColour treeB)
     return nav_thing_can_travel_over_lava;
 }
 
+// Only strict queries use these checks. Normal routing may deliberately plan
+// a route through enemy doors (to attack them), which must remain possible.
+static TbBool physical_triangle_door_allowed(long tri_id)
+{
+    if ((get_triangle_tree_alt(tri_id) & NAVMAP_PHYSICAL_DOOR) == 0)
+        return true;
+    if (triangle_is_invalid(get_triangle(tri_id)))
+        return false;
+    const struct Point *a = get_triangle_point(tri_id, 0);
+    const struct Point *b = get_triangle_point(tri_id, 1);
+    const struct Point *c = get_triangle_point(tri_id, 2);
+    MapSubtlCoord x = (a->x + b->x + c->x) / 3;
+    MapSubtlCoord y = (a->y + b->y + c->y) / 3;
+    struct Thing *door = get_door_for_position(x, y);
+    return !thing_is_invalid(door) && door_will_open_for_thing(door, physical_route_creature);
+}
+
+static long navigation_rule_for_triangles(long from, long to)
+{
+    NavColour a = get_triangle_tree_alt(from);
+    NavColour b = get_triangle_tree_alt(to);
+    if (physical_route_creature != NULL && b != NAV_COL_UNSET && (b & NAVMAP_PHYSICAL_DOOR))
+    {
+        if (!physical_triangle_door_allowed(to))
+            return NavigationRule_Blocked;
+        // Use the live lock/alliance state, not the cached combat/visibility bits.
+        b &= ~NAVMAP_OWNERSELECT_MASK;
+    }
+    return nav_rulesA2B(a, b);
+}
+
 long init_navigation(void)
 {
+    route_query_revision++;
     IanMap = (NavColour *)&game.navigation_map;
     init_navigation_map();
     triangulate_map(IanMap);
@@ -335,6 +375,7 @@ long init_navigation(void)
 
 long update_navigation_triangulation(long start_x, long start_y, long end_x, long end_y)
 {
+    route_query_revision++;
     long sx;
     long sy;
     long ex;
@@ -574,7 +615,7 @@ void waypoint_normal(long tri1_id, long cor1_id, int32_t *norm_x, int32_t *norm_
     {
         int ntri;
         ntri = Triangles[tri2_id].tags[cor2_id];
-        if (!nav_rulesA2B(get_triangle_tree_alt(tri2_id), get_triangle_tree_alt(ntri)))
+        if (!navigation_rule_for_triangles(tri2_id, ntri))
             break;
         cor2_id = link_find(ntri, tri2_id);
         if (cor2_id < 0)
@@ -601,7 +642,7 @@ void waypoint_normal(long tri1_id, long cor1_id, int32_t *norm_x, int32_t *norm_
     {
         int ntri;
         ntri = Triangles[tri3_id].tags[cor3_id];
-        if (!nav_rulesA2B(get_triangle_tree_alt(tri3_id), get_triangle_tree_alt(ntri)))
+        if (!navigation_rule_for_triangles(tri3_id, ntri))
             break;
         cor3_id = link_find(ntri, tri3_id);
         if (cor3_id < 0)
@@ -1585,7 +1626,7 @@ TbBool triangle_check_and_add_navitree_fwd(long ttri)
                 {
                     long mvcost;
                     long navrule;
-                    navrule = nav_rulesA2B(k_alt, ttri_alt);
+                    navrule = navigation_rule_for_triangles(k, ttri);
                     if (navrule)
                     {
                         mvcost = cost_to_start(k);
@@ -1623,7 +1664,7 @@ TbBool triangle_check_and_add_navitree_bak(long ttri)
     for (i = 0; i < 3; i++)
     {
         k = tri->tags[i];
-        if (!is_current_tag(k))
+        if (!is_current_tag(k) && (physical_route_creature == NULL || fits_thro(ttri, n)))
         {
             NavColour ttri_alt;
             NavColour k_alt;
@@ -1633,7 +1674,7 @@ TbBool triangle_check_and_add_navitree_bak(long ttri)
             {
                 long mvcost;
                 long navrule;
-                navrule = nav_rulesA2B(ttri_alt, k_alt);
+                navrule = navigation_rule_for_triangles(ttri, k);
                 if (navrule)
                 {
                     mvcost = cost_to_start(k);
@@ -2671,6 +2712,51 @@ long ariadne_count_waypoints_on_creature_route_to_target_f(const struct Thing *t
     return path.waypoints_num;
 }
 
+long ariadne_position_triangle(const struct Coord3d *pos)
+{
+    return triangle_findSE8(pos->x.val, pos->y.val);
+}
+
+static long measured_route_length(const struct Path *path, const struct Coord3d *srcpos, const struct Coord3d *dstpos)
+{
+    if (path->waypoints_num <= 0 || path->waypoints_num > ARID_PATH_WAYPOINTS_COUNT)
+        return -1;
+    long x = srcpos->x.val, y = srcpos->y.val;
+    long length = 0;
+    for (long i = 0; i < path->waypoints_num; i++)
+    {
+        long dx = labs(path->waypoints[i].x - x);
+        long dy = labs(path->waypoints[i].y - y);
+        length += max(max(dx, dy), LbDiagonalLength(dx, dy));
+        x = path->waypoints[i].x;
+        y = path->waypoints[i].y;
+    }
+    if (x != dstpos->x.val || y != dstpos->y.val)
+        return -1;
+    return length;
+}
+
+long ariadne_creature_route_length_f(const struct Thing *thing, const struct Coord3d *srcpos,
+    const struct Coord3d *dstpos, AriadneRouteFlags flags, const char *func_name)
+{
+    struct Path path;
+    memset(&path, 0, sizeof(path));
+    const long previous_owner = owner_player_navigating;
+    const long previous_lava = nav_thing_can_travel_over_lava;
+    const struct Thing *previous_physical = physical_route_creature;
+    physical_route_creature = (flags & AridRtF_Physical) ? thing : NULL;
+    nav_thing_can_travel_over_lava = creature_can_travel_over_lava(thing);
+    owner_player_navigating = ((flags & AridRtF_NoOwner) && !physical_route_creature) ? -1 : thing->owner;
+    long nav_size = thing_nav_block_sizexy(thing);
+    if (nav_size > 0) nav_size--;
+    path_init8_wide_f(&path, srcpos->x.val, srcpos->y.val, dstpos->x.val, dstpos->y.val,
+        -2, nav_size, func_name);
+    physical_route_creature = previous_physical;
+    nav_thing_can_travel_over_lava = previous_lava;
+    owner_player_navigating = previous_owner;
+    return measured_route_length(&path, srcpos, dstpos);
+}
+
 AriadneReturn ariadne_invalidate_creature_route(struct Thing *thing)
 {
     struct CreatureControl *cctrl;
@@ -3294,6 +3380,13 @@ void path_init8_wide_f(struct Path *path, long start_x, long start_y, long end_x
         return;
     }
     NAVIDBG(19,"%s: regions connected", func_name);
+    if (physical_route_creature != NULL)
+    {
+        NavColour dest = get_triangle_tree_alt(tree_triB);
+        if (!physical_triangle_door_allowed(tree_triB) ||
+            ((dest & NAVMAP_UNSAFE_SURFACE) && !nav_thing_can_travel_over_lava))
+            return;
+    }
     edgelen_init();
     {
         int creature_radius;
@@ -4705,7 +4798,9 @@ TbBool triangulation_border_start(int32_t *border_a, int32_t *border_b)
 NavColour get_navigation_colour_for_door(long stl_x, long stl_y)
 {
     struct Thing *doortng;
-    NavColour colour = (1 << NAVMAP_FLOORHEIGHT_BIT);
+    NavColour colour = (1 << NAVMAP_FLOORHEIGHT_BIT) | NAVMAP_PHYSICAL_DOOR;
+    if ((subtile_slab(stl_x) + subtile_slab(stl_y)) & 1)
+        colour |= NAVMAP_DOOR_PARITY;
 
     doortng = get_door_for_position(stl_x, stl_y);
     if (thing_is_invalid(doortng))

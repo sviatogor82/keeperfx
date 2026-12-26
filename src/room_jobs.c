@@ -374,6 +374,15 @@ TbBool creature_setup_random_move_for_job_in_room_f(struct Thing *creatng, struc
     struct Coord3d pos;
     TbBool result;
     unsigned long room_area = get_flags_for_job(jobpref) & (JoKF_WorkOnAreaBorder|JoKF_WorkOnAreaCenter);
+    unsigned char area = RoArC_ANY;
+    if (room_area == JoKF_WorkOnAreaBorder) area = RoArC_BORDER;
+    if (room_area == JoKF_WorkOnAreaCenter) area = RoArC_CENTER;
+    if (get_room_thing_is_on(creatng) != room)
+    {
+        if (find_reachable_room_position(creatng, room, nav_flags, area, INT32_MAX, &pos) < 0)
+            return false;
+        return setup_person_move_to_coord(creatng, &pos, nav_flags);
+    }
     switch (room_area)
     {
     case JoKF_WorkOnAreaBorder:
@@ -394,10 +403,13 @@ TbBool creature_setup_random_move_for_job_in_room_f(struct Thing *creatng, struc
     {
         if (!setup_person_move_to_position_f(creatng, pos.x.stl.num, pos.y.stl.num, nav_flags, func_name)) {
             SYNCDBG(4,"%s: Cannot move %s index %d in %s room",func_name,thing_model_name(creatng),(int)creatng->index,room_code_name(room->kind));
-            result = false;
+            result = find_reachable_room_position(creatng, room, nav_flags, area, INT32_MAX, &pos) >= 0 &&
+                setup_person_move_to_coord(creatng, &pos, nav_flags);
         }
     } else {
         SYNCDBG(4,"%s: No position to move %s index %d in %s room",func_name,thing_model_name(creatng),(int)creatng->index,room_code_name(room->kind));
+        result = find_reachable_room_position(creatng, room, nav_flags, area, INT32_MAX, &pos) >= 0 &&
+            setup_person_move_to_coord(creatng, &pos, nav_flags);
     }
     return result;
 }
@@ -439,11 +451,13 @@ TbBool setup_random_head_for_room(struct Thing *thing, struct Room *room, unsign
         pos.z.val = subtile_coord(1,0);
     } else
     {
-        if (!find_random_valid_position_for_thing_in_room(thing, room, &pos)) {
+        if (find_reachable_room_position(thing, room, move_flags, RoArC_ANY, INT32_MAX, &pos) < 0) {
             return false;
         }
     }
-    return setup_person_move_to_coord(thing, &pos, move_flags);
+    if (setup_person_move_to_coord(thing, &pos, move_flags)) return true;
+    return find_reachable_room_position(thing, room, move_flags, RoArC_ANY, INT32_MAX, &pos) >= 0 &&
+        setup_person_move_to_coord(thing, &pos, move_flags);
 }
 
 /**

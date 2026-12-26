@@ -110,6 +110,7 @@ enum CreatureNavigationRadius {
 enum AriadneRouteFlagValues {
     AridRtF_Default   = 0x00,
     AridRtF_NoOwner   = 0x01,
+    AridRtF_Physical  = 0x02, // Query only: doors must open without being attacked.
 };
 
 enum AriadneUpdateStateValues {
@@ -263,6 +264,11 @@ AriadneReturn ariadne_prepare_creature_route_to_target_f(const struct Thing *thi
     const struct Coord3d *srcpos, const struct Coord3d *dstpos, long speed, AriadneRouteFlags flags, const char *func_name);
 long ariadne_count_waypoints_on_creature_route_to_target_f(const struct Thing *thing,
     const struct Coord3d *srcpos, const struct Coord3d *dstpos, AriadneRouteFlags flags, const char *func_name);
+// Full route length in map coordinates, or -1 on failure. Does not store a creature route.
+long ariadne_creature_route_length_f(const struct Thing *thing, const struct Coord3d *srcpos,
+    const struct Coord3d *dstpos, AriadneRouteFlags flags, const char *func_name);
+long ariadne_position_triangle(const struct Coord3d *pos);
+uint32_t ariadne_route_query_revision(void);
 AriadneReturn ariadne_invalidate_creature_route(struct Thing *thing);
 
 TbBool navigation_points_connected(struct Coord3d *pt1, struct Coord3d *pt2);

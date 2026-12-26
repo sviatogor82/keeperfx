@@ -238,7 +238,7 @@ TbBool good_setup_attack_rooms(struct Thing *creatng, long dngn_id)
         return false;
     }
     struct Coord3d pos;
-    if (!find_random_valid_position_for_thing_in_room(creatng, room, &pos) || !creature_can_navigate_to_with_storage(creatng, &pos, NavRtF_Default))
+    if (find_reachable_room_position(creatng, room, NavRtF_Default, RoArC_ANY, INT32_MAX, &pos) < 0)
     {
         ERRORLOG("The %s index %d cannot destroy %s because it cannot reach position within it",thing_model_name(creatng),(int)creatng->index,room_code_name(room->kind));
         return false;
@@ -262,7 +262,7 @@ TbBool good_setup_sabotage_rooms(struct Thing* creatng, short dngn_id)
         return false;
     }
     struct Coord3d pos;
-    if (!find_random_valid_position_for_thing_in_room(creatng, room, &pos) || !creature_can_navigate_to_with_storage(creatng, &pos, NavRtF_Default))
+    if (find_reachable_room_position(creatng, room, NavRtF_Default, RoArC_ANY, INT32_MAX, &pos) < 0)
     {
         ERRORLOG("The %s index %d cannot destroy %s because it cannot reach position within it", thing_model_name(creatng), (int)creatng->index, room_code_name(room->kind));
         return false;
@@ -286,7 +286,7 @@ TbBool good_setup_defend_rooms(struct Thing* creatng)
         return false;
     }
     struct Coord3d pos;
-    if (!find_random_valid_position_for_thing_in_room(creatng, room, &pos) || !creature_can_navigate_to_with_storage(creatng, &pos, NavRtF_Default))
+    if (find_reachable_room_position(creatng, room, NavRtF_Default, RoArC_ANY, INT32_MAX, &pos) < 0)
     {
         ERRORLOG("The %s index %d cannot defend %s because it cannot reach position within it", thing_model_name(creatng), (int)creatng->index, room_code_name(room->kind));
         return false;
@@ -311,7 +311,7 @@ TbBool good_setup_loot_treasure_room(struct Thing *thing, long dngn_id)
         return false;
     }
     struct Coord3d pos;
-    if (!find_random_valid_position_for_thing_in_room(thing, room, &pos))
+    if (find_reachable_room_position(thing, room, NavRtF_Default, RoArC_ANY, INT32_MAX, &pos) < 0)
     {
         SYNCDBG(6,"No position for %s index %d in %s owned by player %d",
             thing_model_name(thing),(int)thing->index,room_code_name(room->kind),(int)room->owner);
@@ -337,7 +337,7 @@ TbBool good_setup_loot_research_room(struct Thing *thing, long dngn_id)
         return false;
     }
     struct Coord3d pos;
-    if (!find_random_valid_position_for_thing_in_room(thing, room, &pos))
+    if (find_reachable_room_position(thing, room, NavRtF_Default, RoArC_ANY, INT32_MAX, &pos) < 0)
     {
         SYNCDBG(6,"No position for %s index %d in %s owned by player %d",
             thing_model_name(thing),(int)thing->index,room_code_name(room->kind),(int)room->owner);

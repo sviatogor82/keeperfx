@@ -190,8 +190,8 @@ struct Room *get_best_new_lair_for_creature(struct Thing *creatng)
     const struct CreatureModelConfig* crconf = creature_stats_get_from_thing(creatng);
     struct Dungeon* dungeon = get_dungeon(creatng->owner);
 
-    short *room_scores = (short *)big_scratch;
-    memset(big_scratch, 0, ROOMS_COUNT);
+    struct Room *nearest_room = INVALID_ROOM;
+    long min_distance = INT32_MAX;
 
 
     for (RoomKind rkind = 0; rkind < game.conf.slab_conf.room_types_count; rkind++)
@@ -201,7 +201,7 @@ struct Room *get_best_new_lair_for_creature(struct Thing *creatng)
             room = room_get(dungeon->room_list_start[rkind]);
             while (!room_is_invalid(room))
             {
-                if ( room_has_enough_free_capacity_for_creature_job(room, creatng, Job_TAKE_SLEEP) && creature_can_head_for_room(creatng, room, 0) )
+                if ( room_has_enough_free_capacity_for_creature_job(room, creatng, Job_TAKE_SLEEP) )
                 {
                     TbBool room_has_units_of_same_kind = false;
                     TbBool room_has_units_of_different_kind = false;
@@ -228,49 +228,23 @@ struct Room *get_best_new_lair_for_creature(struct Thing *creatng)
                         }
                     }
                     char lair_score = get_lair_score(room_has_units_of_same_kind,room_has_units_of_different_kind,room_has_lair_enemy);
-                    room_scores[room->index] = lair_score;
-                    if (best_score < lair_score)
-                        best_score = lair_score;
-                }
-                room = room_get(room->next_of_owner);
-            }
-        }
-    }
-
-    if (best_score == 0)
-    {
-        return INVALID_ROOM;
-    }
-
-    struct Room *nearest_room = INVALID_ROOM;
-    MapCoordDelta distance;
-    MapCoordDelta min_distance = INT_MAX;
-    struct Coord3d room_center_pos;
-
-    for (RoomKind rkind = 0; rkind < game.conf.slab_conf.room_types_count; rkind++)
-    {
-        if(room_role_matches(rkind,RoRoF_LairStorage))
-        {
-            room = room_get(dungeon->room_list_start[rkind]);
-            while (!room_is_invalid(room))
-            {
-                if ( room_scores[room->index] == best_score )
-                {
-                    room_center_pos.x.val = subtile_coord_center(room->central_stl_x);
-                    room_center_pos.y.val = subtile_coord_center(room->central_stl_y);
-                    room_center_pos.z.val = get_floor_height_at(&room_center_pos);
-                    distance = get_chessboard_distance(&creatng->mappos, &room_center_pos);
-
-                    if ( min_distance > distance )
+                    if (lair_score > 0 && lair_score >= best_score)
                     {
-                        min_distance = distance;
-                        nearest_room = room;
+                        long limit = (lair_score > best_score) ? INT32_MAX : min_distance;
+                        long distance = find_reachable_room_position(creatng, room, NavRtF_Default, RoArC_ANY, limit, NULL);
+                        if (distance >= 0)
+                        {
+                            best_score = lair_score;
+                            min_distance = distance;
+                            nearest_room = room;
+                        }
                     }
                 }
                 room = room_get(room->next_of_owner);
             }
         }
     }
+
     return nearest_room;
 }
 

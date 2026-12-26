@@ -378,6 +378,10 @@ TbBool evolution_creature_allowed(const struct Thing *creature, ThingModel targe
 {
     if (thing_is_invalid(creature) || !evolution_model_valid(creature->model))
         return false;
+    // Map heroes may gain ordinary levels, but must never evolve while owned
+    // by PLAYER_GOOD. Converted heroes use their current owner's normal rules.
+    if (creature->owner == PLAYER_GOOD)
+        return false;
     const struct Dungeon *dungeon = get_dungeon(creature->owner);
     if (dungeon_invalid(dungeon) || creature_stats_get(creature->model)->grow_up != target)
         return false;

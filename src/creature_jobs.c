@@ -218,10 +218,7 @@ TbBool attempt_anger_job_destroy_rooms(struct Thing *creatng)
     if (room_is_invalid(room)) {
         return false;
     }
-    if (!find_random_valid_position_for_thing_in_room(creatng, room, &pos)) {
-        return false;
-    }
-    if (!creature_can_navigate_to_with_storage(creatng, &pos, NavRtF_NoOwner)) {
+    if (find_reachable_room_position(creatng, room, NavRtF_NoOwner, RoArC_ANY, INT32_MAX, &pos) < 0) {
         return false;
     }
     if (!external_set_thing_state(creatng, CrSt_CreatureVandaliseRooms)) {
@@ -250,10 +247,7 @@ TbBool attempt_anger_job_steal_gold(struct Thing *creatng)
     if (room_is_invalid(room)) {
         return false;
     }
-    if (!find_random_valid_position_for_thing_in_room(creatng, room, &pos)) {
-        return false;
-    }
-    if (!creature_can_navigate_to_with_storage(creatng, &pos, NavRtF_NoOwner)) {
+    if (find_reachable_room_position(creatng, room, NavRtF_NoOwner, RoArC_ANY, INT32_MAX, &pos) < 0) {
         return false;
     }
     if (!external_set_thing_state(creatng, CrSt_CreatureStealGold)) {
@@ -974,11 +968,13 @@ TbBool attempt_job_work_in_room_for_player(struct Thing *creatng, PlayerNumber p
     struct Room *room;
     RoomRole rrole = get_room_role_for_job(new_job);
     SYNCDBG(6,"Starting for %s index %d owner %d and job %s in %s room",thing_model_name(creatng),(int)creatng->index,(int)creatng->owner,creature_job_code_name(new_job),room_role_code_name(rrole));
-    if ((get_flags_for_job(new_job) & JoKF_NeedsCapacity) != 0) {
-        room = find_nearest_room_of_role_for_thing_with_spare_capacity(creatng, creatng->owner, rrole, NavRtF_Default, 1);
-    } else {
-        room = find_nearest_room_of_role_for_thing(creatng, creatng->owner, rrole, NavRtF_Default);
-    }
+    unsigned long job_flags = get_flags_for_job(new_job);
+    unsigned long area_flags = job_flags & (JoKF_WorkOnAreaBorder | JoKF_WorkOnAreaCenter);
+    unsigned char area = RoArC_ANY;
+    if (area_flags == JoKF_WorkOnAreaBorder) area = RoArC_BORDER;
+    if (area_flags == JoKF_WorkOnAreaCenter) area = RoArC_CENTER;
+    room = find_nearest_room_for_creature_job_area(creatng, creatng->owner, rrole,
+        (job_flags & JoKF_NeedsCapacity) ? 1 : 0, area);
     if (room_is_invalid(room)) {
         return false;
     }

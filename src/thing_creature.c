@@ -1667,7 +1667,14 @@ void process_thing_spell_teleport_effects(struct Thing *thing, struct CastedSpel
         pos.x.val = subtile_coord_center(cctrl->teleport_x);
         pos.y.val = subtile_coord_center(cctrl->teleport_y);
         pos.z.val = get_floor_height_at(&pos);
-        if (thing_in_wall_at(thing, &pos))
+        // Automatic movement must never use the possession UI's fallback
+        // destinations, or bypass a door/terrain change during the spell.
+        if (!is_thing_directly_controlled(thing))
+        {
+            if (!creature_can_automatically_teleport_to(thing, &pos))
+                return;
+        }
+        else if (thing_in_wall_at(thing, &pos))
         {
             if (creature_is_dragging_something(thing))
             {

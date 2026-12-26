@@ -39,6 +39,7 @@ enum SlabBlockedFlags {
 enum NaviRouteFlagValues {
     NavRtF_Default   = 0x00,
     NavRtF_NoOwner   = 0x01,
+    NavRtF_Physical  = 0x02, // For route-length queries only.
 };
 
 
@@ -69,6 +70,10 @@ TbBool creature_can_travel_over_lava(const struct Thing *creatng);
 TbBool can_step_on_unsafe_terrain_at_position(const struct Thing *creatng, MapSubtlCoord stl_x, MapSubtlCoord stl_y);
 TbBool terrain_toxic_for_creature_at_position(const struct Thing *creatng, MapSubtlCoord stl_x, MapSubtlCoord stl_y);
 
+long creature_route_length_f(const struct Thing *thing, const struct Coord3d *srcpos,
+    const struct Coord3d *dstpos, NaviRouteFlags flags, const char *func_name);
+#define creature_route_length(thing,src,dst,flags) creature_route_length_f(thing,src,dst,flags,__func__)
+TbBool creature_can_automatically_teleport_to(const struct Thing *thing, const struct Coord3d *dstpos);
 TbBool creature_can_navigate_to_f(const struct Thing *thing, struct Coord3d *pos, NaviRouteFlags flags, const char *func_name);
 #define creature_can_navigate_to(thing,pos,flags) creature_can_navigate_to_f(thing,pos,flags,__func__)
 TbBool creature_can_navigate_to_with_storage_f(const struct Thing *crtng, const struct Coord3d *pos, NaviRouteFlags flags, const char *func_name);
