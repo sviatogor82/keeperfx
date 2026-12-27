@@ -573,6 +573,18 @@ long creature_move_to_using_gates(struct Thing *thing, struct Coord3d *pos, Move
         return  1;
     }
     struct CreatureControl* cctrl = creature_control_get_from_thing(thing);
+    // Wallhug may deliberately return our current position while waiting for
+    // its chosen heading. atan2(0,0) would turn us north instead, deadlocking
+    // the wallhug state if it is waiting for another direction.
+    if (cctrl->arid.update_state == AridUpSt_Wallhug &&
+        nextpos.x.val == thing->mappos.x.val && nextpos.y.val == thing->mappos.y.val &&
+        cctrl->arid.wallhug_angle >= 0 && cctrl->arid.wallhug_angle <= ANGLE_MASK)
+    {
+        long angle = (cctrl->arid.wallhug_angle + (backward ? DEGREES_180 : 0)) & ANGLE_MASK;
+        creature_turn_to_face_angle(thing, angle);
+        creature_set_speed(thing, 0);
+        return 0;
+    }
     if ( backward )
     {
         if (creature_turn_to_face_backwards(thing, &nextpos) > 0)
