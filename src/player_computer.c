@@ -49,6 +49,7 @@
 #include "thing_navigate.h"
 #include "thing_traps.h"
 
+#include "tick_profile.h"
 #include "post_inc.h"
 
 #ifdef __cplusplus
@@ -1405,7 +1406,11 @@ void computer_check_events(struct Computer2 *comp)
                       (event->owner == dungeon->owner) &&
                       (event->kind == cevent->mevent_kind) )
                 {
-                    if (computer_event_func_list[cevent->func_event](comp, cevent, event) == 1) {
+                    struct TickProfileScope tp = tick_profile_enter(TP_AIEvent);
+                    long event_result = computer_event_func_list[cevent->func_event](comp, cevent, event);
+                    uint64_t elapsed = tick_profile_leave(tp);
+                    if (elapsed >= 20000000) SYNCLOG("TickProfileAI event player=%d name=%s fights=%ld ms=%.3f", (int)dungeon->owner, cevent->name, (long)dungeon->fights_num, elapsed/1000000.0);
+                    if (event_result == 1) {
                         SYNCDBG(5,"Player %d reacted on %s",(int)dungeon->owner,cevent->name);
                         cevent->last_test_gameturn = get_gameturn();
                     }
@@ -1421,7 +1426,11 @@ void computer_check_events(struct Computer2 *comp)
                 break;
             }
             {
-                if (computer_event_test_func_list[cevent->func_test](comp,cevent) == 1) {
+                struct TickProfileScope tp = tick_profile_enter(TP_AIEvent);
+                long test_result = computer_event_test_func_list[cevent->func_test](comp,cevent);
+                uint64_t elapsed = tick_profile_leave(tp);
+                if (elapsed >= 20000000) SYNCLOG("TickProfileAI event_test player=%d name=%s fights=%ld ms=%.3f", (int)dungeon->owner, cevent->name, (long)dungeon->fights_num, elapsed/1000000.0);
+                if (test_result == 1) {
                     SYNCDBG(5,"Player %d reacted on %s",(int)dungeon->owner,cevent->name);
                 }
                 // Update test turn no matter if event triggered something
@@ -1455,7 +1464,10 @@ TbBool process_checks(struct Computer2 *comp)
             if ((delta > interval) && (computer_check_func_list[ccheck->func] != NULL))
             {
                 SYNCDBG(8,"Executing check %ld, \"%s\"",i,ccheck->name);
+                struct TickProfileScope tp = tick_profile_enter(TP_AICheck);
                 computer_check_func_list[ccheck->func](comp, ccheck);
+                uint64_t elapsed = tick_profile_leave(tp);
+                if (elapsed >= 20000000) SYNCLOG("TickProfileAI check player=%d name=%s fights=%ld ms=%.3f", (int)comp->dungeon->owner, ccheck->name, (long)comp->dungeon->fights_num, elapsed/1000000.0);
                 ccheck->last_run_turn = get_gameturn();
             }
         }
@@ -1545,7 +1557,10 @@ TbBool process_processes_and_task(struct Computer2 *comp)
             break;
         }
         SYNCDBG(7,"Performing process \"%s\"",cproc->name);
+        struct TickProfileScope tp = tick_profile_enter(TP_AIProcess);
         long result = callback(comp, cproc);
+        uint64_t elapsed = tick_profile_leave(tp);
+        if (elapsed >= 20000000) SYNCLOG("TickProfileAI process player=%d index=%d fights=%ld ms=%.3f", (int)comp->dungeon->owner, idx, (long)comp->dungeon->fights_num, elapsed/1000000.0);
         if (comp->task_state == CTaskSt_Perform && comp->ongoing_process == idx)
         {
             if (computer_process_is_terminal(cproc) || result == CProcRet_Finish || result == CProcRet_Unk3)

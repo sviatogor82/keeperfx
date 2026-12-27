@@ -132,12 +132,128 @@
 #include "moonphase.h"
 #include "frontmenu_ingame_map.h"
 #include <stdint.h>
+#include <chrono>
+#include "tick_profile.h"
 
 #ifdef FUNCTESTING
   #include "ftests/ftest.h"
 #endif
 
 #include "post_inc.h"
+
+// BEGIN TEMPORARY TICK PROFILE (1.29 Update 1 diagnostic)
+namespace {
+using TPClock = std::chrono::steady_clock;
+uint64_t tp_now() {
+    return (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(TPClock::now().time_since_epoch()).count();
+}
+#define TP_NAME(name, text) text,
+const char *const tp_names[] = { TP_CATEGORIES(TP_NAME) };
+#undef TP_NAME
+struct TPStat { uint64_t exclusive, max_inclusive; unsigned calls; };
+struct TPFrame {
+    bool active;
+    int current;
+    uint64_t started, last;
+    unsigned long turn;
+    TPStat stat[TP_Count];
+};
+TPFrame tp_frame = {};
+struct TPPeriod {
+    unsigned frames, slow;
+    uint64_t total, maximum, category[TP_Count];
+};
+TPPeriod tp_period = {};
+constexpr uint64_t tp_slow_ns = 100000000;
+void tp_charge(uint64_t now) {
+    tp_frame.stat[tp_frame.current].exclusive += now - tp_frame.last;
+    tp_frame.last = now;
+}
+void tp_report(const char *kind, uint64_t elapsed, unsigned long end_turn) {
+    char line[3072];
+    int used = snprintf(line, sizeof(line), "TickProfile kind=%s start_turn=%lu end_turn=%lu total_ms=%.3f paused=%d",
+        kind, tp_frame.turn, end_turn, elapsed / 1000000.0,
+        (int)((game.operation_flags & GOF_Paused) != 0));
+    if (used < 0 || (size_t)used >= sizeof(line)) return;
+    for (int i=0; i<TP_Count; ++i) {
+        const TPStat &s = tp_frame.stat[i];
+        if (s.exclusive == 0 && s.calls == 0) continue;
+        int n = snprintf(line+used, sizeof(line)-used, " %s=%.3f/%u/%.3f", tp_names[i],
+            s.exclusive/1000000.0, s.calls, s.max_inclusive/1000000.0);
+        if (n < 0 || (size_t)n >= sizeof(line)-(size_t)used) break;
+        used += n;
+    }
+    SYNCLOG("%s", line);
+}
+void tp_period_report(unsigned long turn) {
+    char line[2048];
+    int used = snprintf(line, sizeof(line), "TickProfileSummary turn=%lu frames=%u slow=%u mean_ms=%.3f max_ms=%.3f",
+        turn,tp_period.frames,tp_period.slow,tp_period.total/1000000.0/tp_period.frames,tp_period.maximum/1000000.0);
+    if (used < 0 || (size_t)used >= sizeof(line)) return;
+    for (int i=0; i<TP_Count; ++i) {
+        int n = snprintf(line+used,sizeof(line)-used," %s_mean=%.3f",tp_names[i],tp_period.category[i]/1000000.0/tp_period.frames);
+        if (n < 0 || (size_t)n >= sizeof(line)-(size_t)used) break;
+        used += n;
+    }
+    SYNCLOG("%s",line);
+}
+// A draw can occur inside packet handling (network yield). In that case
+// it is a nested category, not another root. Never reset a live root.
+class TPFrameGuard {
+    bool owns;
+    bool logic;
+    TickProfileScope nested;
+public:
+    explicit TPFrameGuard(bool is_logic): owns(!tp_frame.active), logic(is_logic), nested{} {
+        if (!owns) { nested=tick_profile_enter(is_logic?TP_Other:TP_Render); return; }
+        tp_frame = {};
+        tp_frame.active=true;
+        tp_frame.current=TP_Other;
+        tp_frame.turn=(unsigned long)get_gameturn();
+        tp_frame.started=tp_frame.last=tp_now();
+    }
+    ~TPFrameGuard() {
+        if (!owns) { tick_profile_leave(nested); return; }
+        const uint64_t now=tp_now();
+        tp_charge(now);
+        const uint64_t elapsed=now-tp_frame.started;
+        const unsigned long end_turn=(unsigned long)get_gameturn();
+        tp_frame.active=false; // Logging must not be included in this sample.
+        if (elapsed>=tp_slow_ns) tp_report(logic?"logic":"draw",elapsed,end_turn);
+        if (logic && end_turn!=tp_frame.turn) {
+            ++tp_period.frames;
+            tp_period.slow+=(elapsed>=tp_slow_ns);
+            tp_period.total+=elapsed;
+            if (elapsed>tp_period.maximum) tp_period.maximum=elapsed;
+            for (int i=0;i<TP_Count;++i) tp_period.category[i]+=tp_frame.stat[i].exclusive;
+            if (tp_period.frames>=1200) { tp_period_report(end_turn); tp_period={}; }
+        }
+    }
+    TPFrameGuard(const TPFrameGuard&)=delete;
+    TPFrameGuard& operator=(const TPFrameGuard&)=delete;
+};
+} // namespace
+extern "C" struct TickProfileScope tick_profile_enter(enum TickProfileCategory category) {
+    if (!tp_frame.active) return {0,-1,-1};
+    const uint64_t now=tp_now();
+    tp_charge(now);
+    const int previous=tp_frame.current;
+    tp_frame.current=category;
+    ++tp_frame.stat[category].calls;
+    return {now,previous,category};
+}
+extern "C" uint64_t tick_profile_leave(struct TickProfileScope scope) {
+    if (scope.category<0 || !tp_frame.active) return 0;
+    const uint64_t now=tp_now();
+    tp_charge(now);
+    TPStat &s=tp_frame.stat[scope.category];
+    const uint64_t elapsed=now-scope.started;
+    if (elapsed>s.max_inclusive) s.max_inclusive=elapsed;
+    tp_frame.current=scope.previous;
+    return elapsed;
+}
+// END TEMPORARY TICK PROFILE
+
 
 #ifdef _MSC_VER
 #define strcasecmp _stricmp
@@ -2422,7 +2538,7 @@ void process_dungeons(void)
   process_dungeon_power_magic();
   process_dungeon_devastation_effects();
   process_entrance_generation();
-  process_payday();
+  TP_CALL(Payday, process_payday());
   process_things_in_dungeon_hand();
   SYNCDBG(9,"Finished");
 }
@@ -2761,8 +2877,8 @@ void update(void)
     struct PlayerInfo *player;
     SYNCDBG(4,"Starting for turn %ld",(long)get_gameturn());
 
-    process_packets();
-    api_update_server();
+    TP_CALL(Packets, process_packets());
+    TP_CALL(Api, api_update_server());
 
     if (quit_game || exit_keeper) {
         return;
@@ -2782,33 +2898,33 @@ void update(void)
             clear_flag(player->additional_flags, PlaAF_LightningPaletteIsActive);
         }
         clear_active_dungeons_stats();
-        update_creature_pool_state();
+        TP_CALL(Pool, update_creature_pool_state());
         if ((get_gameturn() & 0x01) != 0)
             update_animating_texture_maps();
-        update_things();
-        process_rooms();
-        process_dungeons();
-        update_research();
-        update_manufacturing();
-        event_process_events();
-        update_all_events();
-        process_level_script();
+        TP_CALL(Things, update_things());
+        TP_CALL(Rooms, process_rooms());
+        TP_CALL(Dungeons, process_dungeons());
+        TP_CALL(Production, update_research());
+        TP_CALL(Production, update_manufacturing());
+        TP_CALL(Events, event_process_events());
+        TP_CALL(Events, update_all_events());
+        TP_CALL(Script, process_level_script());
         process_fx_lines();
-        lua_on_game_tick();
+        TP_CALL(Script, lua_on_game_tick());
         if ((game.view_mode_flags & GNFldD_ComputerPlayerProcessing) != 0)
-            process_computer_players2();
-        process_players();
-        process_action_points();
+            TP_CALL(AI, process_computer_players2());
+        TP_CALL(Players, process_players());
+        TP_CALL(Events, process_action_points());
         player = get_my_player();
         if (player->view_mode == PVM_CreatureView)
         {
             struct Thing *thing = thing_get(player->controlled_thing_idx);
             update_first_person_object_ambience(thing);
         }
-        update_footsteps_nearest_camera(get_player_active_camera(player));
+        TP_CALL(Sound, update_footsteps_nearest_camera(get_player_active_camera(player)));
         PaletteFadePlayer(player);
         process_armageddon();
-        update_global_lighting();
+        TP_CALL(Lighting, update_global_lighting());
 #if (BFDEBUG_LEVEL > 9)
         lights_stats_debug_dump();
         things_stats_debug_dump();
@@ -2819,7 +2935,7 @@ void update(void)
 
     message_update();
     update_all_players_cameras();
-    update_player_sounds();
+    TP_CALL(Sound, update_player_sounds());
     SYNCDBG(6,"Finished");
 }
 
@@ -3502,6 +3618,7 @@ void gameplay_loop_logic()
         game.process_turn_time -= 1.0;
     }
 
+    TPFrameGuard tp_logic(true);
     frametime_start_measurement(Frametime_Logic);
     if (frametime_enabled())
         framerate_measurement_capture(Framerate_Logic);
@@ -3519,9 +3636,9 @@ void gameplay_loop_logic()
     }
 #endif // FUNCTESTING
     do_draw = display_should_be_updated_this_turn() || (!LbIsActive());
-    poll_inputs();
-    input_eastegg();
-    input();
+    TP_CALL(Input, poll_inputs());
+    TP_CALL(Input, input_eastegg());
+    TP_CALL(Input, input());
     update();
     frametime_end_measurement(Frametime_Logic);
 
@@ -3535,11 +3652,12 @@ void gameplay_loop_logic()
 void gameplay_loop_draw()
 {
     // Floats are used a lot in the drawing related functions. But keep in mind integers are typically preferred for logic related functions.
+    TPFrameGuard tp_draw(false);
     frametime_start_measurement(Frametime_Draw);
 
     // Update lights
     if ((game.operation_flags & GOF_Paused) == 0) {
-        update_light_render_area();
+        TP_CALL(Lighting, update_light_render_area());
     }
 
     if (quit_game || exit_keeper) {
@@ -3548,9 +3666,9 @@ void gameplay_loop_draw()
     if ( do_draw ) {
         if (frametime_enabled())
             framerate_measurement_capture(Framerate_Draw);
-        keeper_screen_redraw();
+        TP_CALL(Render, keeper_screen_redraw());
     }
-    keeper_wait_for_screen_focus();
+    TP_CALL(Focus, keeper_wait_for_screen_focus());
     // Direct information/error messages
     if (LbScreenLock() == Lb_SUCCESS) {
         if ( do_draw ) {
@@ -3561,7 +3679,7 @@ void gameplay_loop_draw()
     }
     // Move the graphics window to center of screen buffer and swap screen
     if ( do_draw ) {
-        keeper_screen_swap();
+        TP_CALL(Swap, keeper_screen_swap());
     }
     frametime_end_measurement(Frametime_Draw);
     last_draw_completed_time = get_time_tick_ns();
@@ -3665,6 +3783,8 @@ void keeper_gameplay_loop(void)
     SYNCDBG(0,"Entering the gameplay loop for level %d",(int)get_loaded_level_number());
     LbErrorParachuteUpdate(); // For some reasone parachute keeps changing; Remove when won't be needed anymore
 
+    tp_period = {};
+    SYNCLOG("TickProfile enabled: slow_ms=100 fields=exclusive_ms/calls/max_inclusive_ms");
     initial_time_point();
     LbSleepExtInit();
 

@@ -61,6 +61,7 @@
 #include "gui_msgs.h"
 
 #include "keeperfx.hpp"
+#include "tick_profile.h"
 #include "post_inc.h"
 
 #ifdef __cplusplus
@@ -4604,7 +4605,13 @@ long process_tasks(struct Computer2 *comp)
             if ((n > 0) && (n < sizeof(task_function)/sizeof(task_function[0])))
             {
                 SYNCDBG(12,"Task %s",computer_task_code_name(n));
+                long task_idx = ctask - game.computer_task;
+                long remaining = n == CTT_MoveCreaturesToDefend ? ctask->move_to_defend.repeat_num : -1;
+                int held = comp->held_thing_idx;
+                struct TickProfileScope tp = tick_profile_enter(TP_AITask);
                 task_function[n].func(comp, ctask);
+                uint64_t elapsed = tick_profile_leave(tp);
+                if (elapsed >= 20000000) SYNCLOG("TickProfileAI task player=%d index=%ld type=%s fights=%ld remaining=%ld held=%d ms=%.3f", (int)comp->dungeon->owner, task_idx, computer_task_code_name(n), (long)comp->dungeon->fights_num, remaining, held, elapsed/1000000.0);
                 ndone++;
             } else
             {

@@ -55,6 +55,7 @@
 #include "game_legacy.h"
 #include "player_instances.h"
 #include "ariadne.h"
+#include "tick_profile.h"
 #include "post_inc.h"
 
 #ifdef __cplusplus
@@ -446,7 +447,7 @@ static TbBool worker_room_capacity(const struct Room *room, RoomRole role, const
     return room->used_capacity < room->total_capacity;
 }
 
-struct Room *worker_find_delivery_room(const struct Thing *worker, const struct Coord3d *from,
+static struct Room *worker_find_delivery_room_unprofiled(const struct Thing *worker, const struct Coord3d *from,
     RoomRole role, const struct Thing *target, const struct Room *skip, struct Coord3d *pos, long *length)
 {
     struct Dungeon *dungeon = get_dungeon(worker->owner);
@@ -495,6 +496,15 @@ struct Room *worker_find_delivery_room(const struct Thing *worker, const struct 
     }
     if (length != NULL) *length = room_is_invalid(best_room) ? -1 : best;
     return best_room;
+}
+
+struct Room *worker_find_delivery_room(const struct Thing *worker, const struct Coord3d *from,
+    RoomRole role, const struct Thing *target, const struct Room *skip, struct Coord3d *pos, long *length)
+{
+    struct TickProfileScope tp_scope = tick_profile_enter(TP_WorkerDelivery);
+    struct Room * result = worker_find_delivery_room_unprofiled(worker, from, role, target, skip, pos, length);
+    tick_profile_leave(tp_scope);
+    return result;
 }
 
 static RoomRole worker_task_role(SpDiggerTaskType task)
@@ -636,7 +646,7 @@ static long worker_memo_delivery(struct WorkerDeliveryMemo *memo, unsigned int *
 
 // 0: no assignment; 1: requester assigned; 2: another available worker assigned.
 // Local manual drop requests keep their explicit worker and existing priority.
-long worker_assign_transport(struct Thing *requester, struct Thing *target, struct Thing *trap,
+static long worker_assign_transport_unprofiled(struct Thing *requester, struct Thing *target, struct Thing *trap,
     SpDiggerTaskType task, TbBool choose_best)
 {
     if (!thing_exists(target) || thing_is_dragged_or_pulled(target) || thing_is_picked_up(target)) return 0;
@@ -732,6 +742,15 @@ long worker_assign_transport(struct Thing *requester, struct Thing *target, stru
             get_subtile_number(target->mappos.x.stl.num,target->mappos.y.stl.num),owner,task,true};
     }
     return 0;
+}
+
+long worker_assign_transport(struct Thing *requester, struct Thing *target, struct Thing *trap,
+    SpDiggerTaskType task, TbBool choose_best)
+{
+    struct TickProfileScope tp_scope = tick_profile_enter(TP_WorkerAssign);
+    long result = worker_assign_transport_unprofiled(requester, target, trap, task, choose_best);
+    tick_profile_leave(tp_scope);
+    return result;
 }
 
 long worker_assign_crate_to_trap(struct Thing *requester, struct Thing *crate, TbBool choose_best)

@@ -99,6 +99,7 @@
 #include "lua_cfg_funcs.h"
 
 #include "keeperfx.hpp"
+#include "tick_profile.h"
 #include "post_inc.h"
 
 #ifdef __cplusplus
@@ -2639,6 +2640,7 @@ TngUpdateRet process_creature_state(struct Thing *thing)
         process_person_moods_and_needs(thing);
     if (creature_available_for_combat_this_turn(thing))
     {
+        struct TickProfileScope tp_combat = tick_profile_enter(TP_CombatScan);
         TbBool fighting = creature_look_for_combat(thing);
         if (!fighting) {
             fighting = creature_look_for_enemy_heart_combat(thing);
@@ -2646,6 +2648,7 @@ TngUpdateRet process_creature_state(struct Thing *thing)
         if (!fighting) {
             fighting = creature_look_for_enemy_object_combat(thing);
         }
+        tick_profile_leave(tp_combat);
     }
     creature_look_for_hidden_doors(thing);
     if ((cctrl->combat_flags & CmbtF_DoorFight) == 0)
@@ -6725,7 +6728,7 @@ static struct Coord3d dragged_payload_position(const struct Thing *carrier, cons
     return pos;
 }
 
-TngUpdateRet update_creature(struct Thing *thing)
+static TngUpdateRet update_creature_unprofiled(struct Thing *thing)
 {
     SYNCDBG(19,"Starting for %s index %d",thing_model_name(thing),(int)thing->index);
     TRACE_THING(thing);
@@ -6925,6 +6928,23 @@ TngUpdateRet update_creature(struct Thing *thing)
     process_thing_spell_effects(thing);
     SYNCDBG(19,"Finished");
     return TUFRet_Modified;
+}
+
+TngUpdateRet update_creature(struct Thing *thing)
+{
+    struct TickProfileScope tp_scope = tick_profile_enter(thing_is_creature_digger(thing) ? TP_Digger : TP_Creature);
+    int idx = thing->index, owner = thing->owner, model = thing->model, state = thing->active_state;
+    struct CreatureControl *control = creature_control_get_from_thing(thing);
+    int flags = -1, battle = -1, enemy = -1;
+    if (!creature_control_invalid(control)) {
+        flags = control->combat_flags;
+        battle = control->battle_id;
+        enemy = control->combat.battle_enemy_idx;
+    }
+    TngUpdateRet result = update_creature_unprofiled(thing);
+    uint64_t elapsed = tick_profile_leave(tp_scope);
+    if (elapsed >= 20000000) SYNCLOG("TickProfileCreature player=%d index=%d model=%d state=%d combat_flags=%d battle=%d enemy=%d ms=%.3f", owner, idx, model, state, flags, battle, enemy, elapsed/1000000.0);
+    return result;
 }
 
 TbBool creature_is_slappable(const struct Thing *thing, PlayerNumber plyr_idx)

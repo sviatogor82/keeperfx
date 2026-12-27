@@ -40,6 +40,7 @@
 #include "map_columns.h"
 #include "map_utils.h"
 #include "game_legacy.h"
+#include "tick_profile.h"
 #include "post_inc.h"
 
 #define EDGEFIT_LEN           64
@@ -509,7 +510,7 @@ long init_navigation(void)
     return 1;
 }
 
-long update_navigation_triangulation(long start_x, long start_y, long end_x, long end_y)
+static long update_navigation_triangulation_unprofiled(long start_x, long start_y, long end_x, long end_y)
 {
     if (++route_query_revision == 0) clear_route_search_cache();
     route_cache_stats.revisions++;
@@ -548,6 +549,14 @@ long update_navigation_triangulation(long start_x, long start_y, long end_x, lon
     }
     triangulate_area(IanMap, sx, sy, ex, ey);
     return true;
+}
+
+long update_navigation_triangulation(long start_x, long start_y, long end_x, long end_y)
+{
+    struct TickProfileScope tp_scope = tick_profile_enter(TP_NavMap);
+    long result = update_navigation_triangulation_unprofiled(start_x, start_y, end_x, end_y);
+    tick_profile_leave(tp_scope);
+    return result;
 }
 
 static void edge_points8(long ntri_src, long ntri_dst, int32_t *tipA_x, int32_t *tipA_y, int32_t *tipB_x, int32_t *tipB_y)
@@ -2316,7 +2325,7 @@ static long quality_path_length(const int32_t *route, long count)
     return total;
 }
 
-static long ma_triangle_route_impl(long ttriA, long ttriB, int32_t *routecost, int cache_radius)
+static long ma_triangle_route_impl_unprofiled(long ttriA, long ttriB, int32_t *routecost, int cache_radius)
 {
     long forward_route_length;
     long backward_route_length;
@@ -2399,6 +2408,14 @@ static long ma_triangle_route_impl(long ttriA, long ttriB, int32_t *routecost, i
         }
     }
     return selected;
+}
+
+static long ma_triangle_route_impl(long ttriA, long ttriB, int32_t *routecost, int cache_radius)
+{
+    struct TickProfileScope tp_scope = tick_profile_enter(TP_Triangle);
+    long result = ma_triangle_route_impl_unprofiled(ttriA, ttriB, routecost, cache_radius);
+    tick_profile_leave(tp_scope);
+    return result;
 }
 
 long ma_triangle_route(long ttriA, long ttriB, int32_t *routecost)
@@ -2803,7 +2820,7 @@ static int grid_find(const struct Thing *thing,struct PathWayPoint a,struct Path
     if(!count||!trajectory_same_point(out[count-1],z))return 0;
     return count;
 }
-static void trajectory_grid_alternative(const struct Thing *thing,struct Path *path,long radius)
+static void trajectory_grid_alternative_unprofiled(const struct Thing *thing,struct Path *path,long radius)
 {
     if(path->waypoints_num<2||path->waypoints_num>=ARID_PATH_WAYPOINTS_COUNT)return;
     struct PathWayPoint a=path->start,z=path->waypoints[path->waypoints_num-1];
@@ -2846,9 +2863,16 @@ static void trajectory_grid_alternative(const struct Thing *thing,struct Path *p
     route_cache_stats.grid_accepts++;
 }
 
+static void trajectory_grid_alternative(const struct Thing *thing,struct Path *path,long radius)
+{
+    struct TickProfileScope tp_scope = tick_profile_enter(TP_Grid);
+    trajectory_grid_alternative_unprofiled(thing, path, radius);
+    tick_profile_leave(tp_scope);
+}
+
 static void clear_grid_route_cache(void) { memset(grid_route_cache,0,sizeof(grid_route_cache)); }
 
-static void trajectory_refine_execution_path(const struct Thing *thing, struct Path *path)
+static void trajectory_refine_execution_path_unprofiled(const struct Thing *thing, struct Path *path)
 {
     if (path->waypoints_num <= 0 || path->waypoints_num >= ARID_PATH_WAYPOINTS_COUNT) return;
     long radius = thing_nav_sizexy(thing)/2;
@@ -2924,6 +2948,13 @@ static void trajectory_refine_execution_path(const struct Thing *thing, struct P
         route_cache_stats.trajectory_timed_routes++;
         route_cache_stats.trajectory_counter_ticks += SDL_GetPerformanceCounter()-started;
     }
+}
+
+static void trajectory_refine_execution_path(const struct Thing *thing, struct Path *path)
+{
+    struct TickProfileScope tp_scope = tick_profile_enter(TP_Trajectory);
+    trajectory_refine_execution_path_unprofiled(thing, path);
+    tick_profile_leave(tp_scope);
 }
 
 void ariadne_pull_out_waypoint(const struct Thing *thing, const struct Ariadne *arid, long wpoint_id, struct Coord3d *pos)
@@ -4327,7 +4358,7 @@ AriadneReturn creature_follow_route_to_using_gates(struct Thing *thing, struct C
  * @param subroute Random factor for determining position within route, or negative special value.
  * @param nav_size
  */
-void path_init8_wide_f(struct Path *path, long start_x, long start_y, long end_x, long end_y,
+static void path_init8_wide_f_unprofiled(struct Path *path, long start_x, long start_y, long end_x, long end_y,
     long subroute, unsigned char nav_size, const char *func_name)
 {
     int32_t route_dist;
@@ -4407,6 +4438,14 @@ void path_init8_wide_f(struct Path *path, long start_x, long start_y, long end_x
     } else {
         NAVIDBG(9,"%s: Finished with %3ld waypoints", func_name,(long)path->waypoints_num);
     }
+}
+
+void path_init8_wide_f(struct Path *path, long start_x, long start_y, long end_x, long end_y,
+    long subroute, unsigned char nav_size, const char *func_name)
+{
+    struct TickProfileScope tp_scope = tick_profile_enter(TP_Path);
+    path_init8_wide_f_unprofiled(path, start_x, start_y, end_x, end_y, subroute, nav_size, func_name);
+    tick_profile_leave(tp_scope);
 }
 
 /**

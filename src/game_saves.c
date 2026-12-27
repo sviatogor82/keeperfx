@@ -52,6 +52,7 @@
 #include "lua_base.h"
 #include "lua_triggers.h"
 #include "moonphase.h"
+#include "tick_profile.h"
 #include "post_inc.h"
 
 #ifdef __cplusplus
@@ -307,7 +308,7 @@ int load_game_chunks(TbFileHandle fhandle, struct CatalogueEntry *centry)
  * @param slot_num
  * @return
  */
-TbBool save_game(long slot_num)
+static TbBool save_game_unprofiled(long slot_num)
 {
     if ((slot_num < 0) || (slot_num >= TOTAL_SAVE_SLOTS_COUNT))
     {
@@ -330,6 +331,14 @@ TbBool save_game(long slot_num)
     LbFileClose(handle);
     api_event("GAME_SAVED");
     return true;
+}
+
+TbBool save_game(long slot_num)
+{
+    struct TickProfileScope tp_scope = tick_profile_enter(TP_Save);
+    TbBool result = save_game_unprofiled(slot_num);
+    tick_profile_leave(tp_scope);
+    return result;
 }
 
 TbBool is_save_game_loadable(long slot_num)
