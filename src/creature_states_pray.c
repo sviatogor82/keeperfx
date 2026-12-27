@@ -223,6 +223,7 @@ void unregister_temple_prayer(struct Thing *thing)
  * or new save. Never invent room memberships or change unrelated jobs. */
 void rebuild_temple_prayer_counts(void)
 {
+    temple_sacrifice_validate_loaded();
     uint16_t previous[DUNGEONS_COUNT][CREATURE_TYPES_MAX];
     for (int p = 0; p < DUNGEONS_COUNT; ++p)
     {
@@ -619,6 +620,104 @@ long create_sacrifice_unique_award(struct Coord3d *pos, PlayerNumber plyr_idx, l
   }
 }
 
+// Model zero is NOCREATURE, not an actual reward. Its otherwise unused
+// award slot stores the active flag and low 30 bits of the batch start turn.
+// Real creature awards (models >= 1) and the serialized layout stay intact.
+#define TEMPLE_SACRIFICE_WINDOW 600u
+#define TEMPLE_BATCH_ACTIVE 0x40000000u
+#define TEMPLE_BATCH_TURN_MASK 0x3fffffffu
+
+static uint32_t temple_batch_stamp(const struct Dungeon *dungeon)
+{
+    return (uint32_t)dungeon->creature_awarded[0];
+}
+
+static void temple_batch_set_stamp(struct Dungeon *dungeon, uint32_t stamp)
+{
+    dungeon->creature_awarded[0] = (int)stamp;
+}
+
+static TbBool temple_batch_live(const struct Dungeon *dungeon)
+{
+    uint32_t stamp = temple_batch_stamp(dungeon);
+    return ((stamp & ~TEMPLE_BATCH_TURN_MASK) == TEMPLE_BATCH_ACTIVE) &&
+        (((get_gameturn() - (stamp & TEMPLE_BATCH_TURN_MASK)) & TEMPLE_BATCH_TURN_MASK)
+            < TEMPLE_SACRIFICE_WINDOW);
+}
+
+static void temple_batch_clear(struct Dungeon *dungeon)
+{
+    // Only pending ingredients and the reserved stamp; never real awards, stats, imp discount,
+    // chicken/gold easter-egg counters, script flags, creatures or pool.
+    memset(dungeon->creature_sacrifice, 0, sizeof(dungeon->creature_sacrifice));
+    memset(dungeon->creature_sacrifice_exp, 0, sizeof(dungeon->creature_sacrifice_exp));
+    temple_batch_set_stamp(dungeon, 0);
+}
+
+static void temple_batch_finish_if_empty(struct Dungeon *dungeon)
+{
+    for (int model = 1; model < CREATURE_TYPES_MAX; ++model)
+    {
+        if (dungeon->creature_sacrifice[model] != 0)
+            return;
+    }
+    temple_batch_clear(dungeon);
+}
+
+void temple_sacrifice_begin(struct Dungeon *dungeon)
+{
+    if (!temple_batch_live(dungeon))
+    {
+        temple_batch_clear(dungeon);
+        temple_batch_set_stamp(dungeon, TEMPLE_BATCH_ACTIVE |
+            (get_gameturn() & TEMPLE_BATCH_TURN_MASK));
+    }
+}
+
+void temple_sacrifice_update(void)
+{
+    for (int i = 0; i < DUNGEONS_COUNT; ++i)
+    {
+        struct Dungeon *dungeon = &game.dungeon[i];
+        if (temple_batch_stamp(dungeon) != 0 && !temple_batch_live(dungeon))
+            temple_batch_clear(dungeon);
+    }
+}
+
+void temple_sacrifice_validate_loaded(void)
+{
+    for (int i = 0; i < DUNGEONS_COUNT; ++i)
+    {
+        struct Dungeon *dungeon = &game.dungeon[i];
+        // Pre-1.31 saves have no recorded age. Do not revive old ingredients.
+        if (!temple_batch_live(dungeon))
+            temple_batch_clear(dungeon);
+    }
+}
+
+long temple_sacrifice_count(const struct Dungeon *dungeon, ThingModel model)
+{
+    if (model <= 0 || model >= CREATURE_TYPES_MAX || !temple_batch_live(dungeon))
+        return 0;
+    return dungeon->creature_sacrifice[model];
+}
+
+void temple_sacrifice_set_count(struct Dungeon *dungeon, ThingModel model, unsigned char count)
+{
+    if (model <= 0 || model >= CREATURE_TYPES_MAX)
+        return;
+    if (count != 0)
+        temple_sacrifice_begin(dungeon);
+    else if (!temple_batch_live(dungeon))
+        temple_batch_clear(dungeon);
+    dungeon->creature_sacrifice[model] = count;
+    if (count == 0)
+    {
+        dungeon->creature_sacrifice_exp[model] = 0;
+        temple_batch_finish_if_empty(dungeon);
+    }
+}
+
 long creature_sacrifice_average_exp_level(struct Dungeon *dungeon, struct SacrificeRecipe *sac)
 {
     long num = 0;
@@ -647,9 +746,12 @@ void creature_sacrifice_reset(struct Dungeon *dungeon, struct SacrificeRecipe *s
   for (int i = 0; i < MAX_SACRIFICE_VICTIMS; i++)
   {
       ThingModel model = sac->victims[i];
+      if (model == 0)
+          continue;
       dungeon->creature_sacrifice[model] = 0;
       dungeon->creature_sacrifice_exp[model] = 0;
   }
+  temple_batch_finish_if_empty(dungeon);
 }
 
 static long sacrifice_victim_model_count(struct SacrificeRecipe *sac, ThingModel model)
@@ -673,7 +775,7 @@ TbBool sacrifice_victim_conditions_met(struct Dungeon *dungeon, struct Sacrifice
             continue;
         long required = sacrifice_victim_model_count(sac, model);
         SYNCDBG(6, "Model %d (%s) exists %d times", (int)model, creature_code_name(model), (int)required);
-        if (dungeon->creature_sacrifice[model] < required)
+        if (temple_sacrifice_count(dungeon, model) < required)
             return false;
   }
   return true;
@@ -721,7 +823,8 @@ long process_sacrifice_award(struct Coord3d *pos, ThingModel model, PlayerNumber
             if ( summon_creature(sac->param, pos, plyr_idx, exp_level) )
             {
                 dungeon->lvstats.creatures_from_sacrifice++;
-                dungeon->creature_awarded[sac->param]++;
+                if (sac->param > 0 && sac->param < CREATURE_TYPES_MAX)
+                    dungeon->creature_awarded[sac->param]++;
             }
             ret = SacR_Awarded;
             break;

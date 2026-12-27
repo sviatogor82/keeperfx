@@ -42,6 +42,7 @@
 #include "creature_graphics.h"
 #include "creature_instances.h"
 #include "creature_states.h"
+#include "creature_states_pray.h"
 #include "creature_states_mood.h"
 #include "creature_states_combt.h"
 #include "creature_states_tresr.h"
@@ -1367,12 +1368,13 @@ void add_creature_to_sacrifice_list(PlayerNumber plyr_idx, long model, CrtrExpLe
     ERRORLOG("Player %d cannot sacrifice %s", (int)plyr_idx, thing_class_and_model_name(TCls_Creature, model));
     return;
   }
-  if ((model < 0) || (model >= game.conf.crtr_conf.model_count))
+  if ((model <= 0) || (model >= game.conf.crtr_conf.model_count))
   {
     ERRORLOG("Tried to sacrifice invalid creature model %d",(int)model);
     return;
   }
   dungeon = get_dungeon(plyr_idx);
+  temple_sacrifice_begin(dungeon);
   dungeon->creature_sacrifice[model]++;
   dungeon->creature_sacrifice_exp[model] += exp_level+1;
   dungeon->lvstats.creatures_sacrificed++;

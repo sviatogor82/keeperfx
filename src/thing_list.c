@@ -42,6 +42,7 @@
 #include "config_creature.h"
 #include "config_magic.h"
 #include "creature_states.h"
+#include "creature_states_pray.h"
 #include "creature_states_combt.h"
 #include "player_instances.h"
 #include "engine_camera.h"
@@ -1119,6 +1120,7 @@ unsigned long update_creatures_not_in_list(void)
 void update_things(void)
 {
     SYNCDBG(7,"Starting");
+    temple_sacrifice_update();
     optimised_lights = 0;
     total_lights = 0;
     do_lights = game.lish.light_enabled;

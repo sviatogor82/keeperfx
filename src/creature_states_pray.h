@@ -30,6 +30,7 @@ extern "C" {
 #pragma pack(1)
 
 struct Thing;
+struct Dungeon;
 
 #pragma pack()
 /******************************************************************************/
@@ -53,6 +54,13 @@ TbBool add_anger_to_all_creatures_of_player(PlayerNumber plyr_idx, short percent
 
 TbBool find_temple_pool(int player_idx, struct Coord3d *pos);
 void process_sacrifice_creature(struct Coord3d *pos, ThingModel model, PlayerNumber owner, TbBool partial);
+
+// One fixed 600-turn window per player, shared by ordinary recipes and spell rituals.
+void temple_sacrifice_begin(struct Dungeon *dungeon);
+void temple_sacrifice_update(void);
+void temple_sacrifice_validate_loaded(void);
+long temple_sacrifice_count(const struct Dungeon *dungeon, ThingModel model);
+void temple_sacrifice_set_count(struct Dungeon *dungeon, ThingModel model, unsigned char count);
 
 // A ritual target reserves an owned sacrificial pool for a configured power.
 TbBool temple_ritual_target(PlayerNumber player, PowerKind power, MapSubtlCoord x, MapSubtlCoord y);

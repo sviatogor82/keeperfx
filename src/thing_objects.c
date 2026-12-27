@@ -951,7 +951,7 @@ TbBool temple_check_for_arachnid_join_dungeon(struct Dungeon *dungeon)
         ThingModel crmodel = get_creature_model_with_model_flags(CMF_IsArachnid);
         ThingModel spdigmodel = get_players_special_digger_model(dungeon->owner);
         if ((dungeon->gold_piles_sacrificed == 4) &&
-            (dungeon->creature_sacrifice[spdigmodel] == 4) &&
+            (temple_sacrifice_count(dungeon, spdigmodel) == 4) &&
             (dungeon->owned_creatures_of_model[crmodel] < 4))
         {
             SYNCLOG("Conditions to trigger arachnid met");

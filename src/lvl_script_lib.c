@@ -251,14 +251,15 @@ void set_variable(int player_idx, long var_type, long var_idx, long new_val)
         dungeon->trap_info.activated[var_idx] = saturate_set_unsigned(new_val, 16);
         break;
     case SVar_SACRIFICED:
-        dungeon->creature_sacrifice[var_idx] = saturate_set_unsigned(new_val, 8);
+        temple_sacrifice_set_count(dungeon, var_idx, saturate_set_unsigned(new_val, 8));
         if (find_temple_pool(player_idx, &pos))
         {
             process_sacrifice_creature(&pos, var_idx, player_idx, false);
         }
         break;
     case SVar_REWARDED:
-        dungeon->creature_awarded[var_idx] = new_val;
+        if (var_idx > 0 && var_idx < CREATURE_TYPES_MAX)
+            dungeon->creature_awarded[var_idx] = new_val;
         break;
     default:
         WARNLOG("Unexpected type:%d",(int)var_type);

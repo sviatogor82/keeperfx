@@ -24,6 +24,7 @@
 #include "game_legacy.h"
 #include "room_entrance.h"
 #include "creature_states.h"
+#include "creature_states_pray.h"
 #include "keeperfx.hpp"
 #include "bflib_math.h"
 #include "lvl_script_lib.h"
@@ -255,10 +256,10 @@ long get_condition_value(PlayerNumber plyr_idx, unsigned char valtype, short val
         return dungeon->trap_info.activated[validx];
     case SVar_SACRIFICED:
         dungeon = get_dungeon(plyr_idx);
-        return dungeon->creature_sacrifice[validx];
+        return temple_sacrifice_count(dungeon, validx);
     case SVar_REWARDED:
         dungeon = get_dungeon(plyr_idx);
-        return dungeon->creature_awarded[validx];
+        return (validx > 0 && validx < CREATURE_TYPES_MAX) ? dungeon->creature_awarded[validx] : 0;
     case SVar_EVIL_CREATURES_CONVERTED:
         dungeon = get_dungeon(plyr_idx);
         return dungeon->evil_creatures_converted;

@@ -283,6 +283,8 @@ struct Dungeon {
     struct Coord3d        last_combat_location;
     struct Coord3d        last_eventful_death_location;
     struct Coord3d        last_trap_event_location;
+    /** Actual awards at indices 1..MAX-1. Index 0 (NOCREATURE) stores
+     * the temple batch stamp; reserved to keep save and network layout. */
     int                   creature_awarded[CREATURE_TYPES_MAX];
     CrtrExpLevel          creature_entrance_level;
     uint32_t              evil_creatures_converted;
