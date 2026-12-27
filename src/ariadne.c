@@ -71,7 +71,8 @@ uint32_t ariadne_route_query_revision(void) { return route_query_revision; }
 // A bounded, shared cache of successful directional triangle searches. The
 // exact endpoint coordinates are still used by route_to_path and its funnel.
 // This state is derived from the navigation map, never serialized.
-// Stay within a 256 MiB budget for both cache arrays (548-byte entries).
+// Preserve the original 256 MiB short-route cache. Long routes use a separate
+// approximately 128 MiB bounded arena and index.
 #define ROUTE_CACHE_SETS 122400u
 #define ROUTE_CACHE_WAYS 4u
 #define ROUTE_CACHE_TRIANGLES 128u
@@ -86,6 +87,27 @@ struct RouteSearchEntry {
 };
 static struct RouteSearchEntry route_search_cache[ROUTE_CACHE_SETS][ROUTE_CACHE_WAYS];
 static uint8_t route_search_next[ROUTE_CACHE_SETS];
+// Variable-length sequences packed into 64 KiB blocks. An entry never spans
+// blocks. Reusing a block invalidates its old entries via a generation stamp.
+// This also handles routes beyond 512 triangles, up to the existing tree limit.
+#define LONG_ROUTE_SETS 32768u
+#define LONG_ROUTE_WAYS 4u
+#define LONG_ROUTE_BLOCK_WORDS 16384u
+#define LONG_ROUTE_BLOCKS 1952u
+struct LongRouteEntry {
+    struct RouteSearchKey key;
+    int32_t cost;
+    uint32_t offset, generation;
+    uint16_t count;
+};
+static struct LongRouteEntry long_route_cache[LONG_ROUTE_SETS][LONG_ROUTE_WAYS];
+static uint8_t long_route_next[LONG_ROUTE_SETS];
+static uint32_t long_route_generation[LONG_ROUTE_BLOCKS];
+static int32_t long_route_arena[LONG_ROUTE_BLOCKS][LONG_ROUTE_BLOCK_WORDS];
+static uint32_t long_route_block, long_route_used;
+_Static_assert(TREE_ROUTE_LEN <= LONG_ROUTE_BLOCK_WORDS, "Route must fit in an arena block");
+_Static_assert(TREE_ROUTE_LEN <= UINT16_MAX, "Route count must fit in cache index");
+_Static_assert(sizeof(long_route_cache)+sizeof(long_route_next)+sizeof(long_route_generation)+sizeof(long_route_arena) <= 128u*1024u*1024u, "Long route cache budget");
 // 1.27: short-lived failures only for physical worker routes. Exact key,
 // separate bounded table; never suppress or store failures for ordinary combat.
 #define WORKER_NEGATIVE_CACHE_SIZE 4096u
@@ -102,6 +124,12 @@ static struct RouteCacheStats {
     uint64_t hits, misses, bypasses, stores, evictions, stale_reuses;
     uint64_t door_rejects, failures, long_routes, revisions;
     uint64_t timed_searches, search_counter_ticks, worker_negative_hits;
+    uint64_t long_hits, long_stores, long_evictions, long_block_reuses;
+    uint64_t quality_requests, quality_hits, quality_searches, quality_accepts, quality_budget_exhausted;
+    uint64_t trajectory_shortcuts, trajectory_shortcut_checks;
+    uint64_t trajectory_routes, trajectory_cell_checks, trajectory_fixed_segments;
+    uint64_t trajectory_added_points, trajectory_budget_exhausted, trajectory_wall_segments;
+    uint64_t trajectory_timed_routes, trajectory_counter_ticks, trajectory_wallhug_starts;
 } route_cache_stats;
 static GameTurn route_cache_report_turn;
 static TbBool route_cache_report_started;
@@ -131,6 +159,24 @@ static void route_cache_report_if_due(void)
         route_cache_stats.bypasses, route_cache_stats.stores, route_cache_stats.evictions,
         route_cache_stats.stale_reuses, route_cache_stats.door_rejects, route_cache_stats.failures,
         route_cache_stats.long_routes, route_cache_stats.revisions, route_cache_stats.timed_searches, sample_ms, route_cache_stats.worker_negative_hits);
+    LbJustLog("NavigationQuality: turns=%" PRIu32 "..%" PRIu32 " long_hits=%" PRIu64
+        " long_stores=%" PRIu64 " long_evictions=%" PRIu64 " long_block_reuses=%" PRIu64
+        " quality_requests=%" PRIu64 " quality_hits=%" PRIu64 " quality_searches=%" PRIu64
+        " quality_accepts=%" PRIu64 " quality_budget_exhausted=%" PRIu64 " shortcuts=%" PRIu64
+        " shortcut_checks=%" PRIu64 "\n",
+        route_cache_report_turn, now, route_cache_stats.long_hits, route_cache_stats.long_stores,
+        route_cache_stats.long_evictions, route_cache_stats.long_block_reuses, route_cache_stats.quality_requests,
+        route_cache_stats.quality_hits, route_cache_stats.quality_searches, route_cache_stats.quality_accepts,
+        route_cache_stats.quality_budget_exhausted, route_cache_stats.trajectory_shortcuts, route_cache_stats.trajectory_shortcut_checks);
+    double trajectory_ms = frequency ? (double)route_cache_stats.trajectory_counter_ticks * 1000.0 / frequency : 0.0;
+    LbJustLog("NavigationTrajectory: turns=%" PRIu32 "..%" PRIu32 " routes=%" PRIu64
+        " cell_checks=%" PRIu64 " fixed_segments=%" PRIu64 " added_points=%" PRIu64
+        " budget_exhausted=%" PRIu64 " wall_segments=%" PRIu64 " wallhug_starts=%" PRIu64
+        " timed_routes=%" PRIu64 " sample_ms=%.3f\n", route_cache_report_turn, now,
+        route_cache_stats.trajectory_routes, route_cache_stats.trajectory_cell_checks,
+        route_cache_stats.trajectory_fixed_segments, route_cache_stats.trajectory_added_points,
+        route_cache_stats.trajectory_budget_exhausted, route_cache_stats.trajectory_wall_segments,
+        route_cache_stats.trajectory_wallhug_starts, route_cache_stats.trajectory_timed_routes, trajectory_ms);
     memset(&route_cache_stats, 0, sizeof(route_cache_stats));
     route_cache_report_turn = now;
 }
@@ -140,6 +186,12 @@ static void clear_route_search_cache(void)
     memset(route_search_cache, 0, sizeof(route_search_cache));
     memset(route_search_next, 0, sizeof(route_search_next));
     memset(worker_negative_cache, 0, sizeof(worker_negative_cache));
+    memset(long_route_cache, 0, sizeof(long_route_cache));
+    memset(long_route_next, 0, sizeof(long_route_next));
+    memset(long_route_generation, 0, sizeof(long_route_generation));
+    long_route_block = long_route_used = 0;
+    long_route_generation[0] = 1;
+    // Arena contents need not be cleared: no index points to them.
 }
 
 
@@ -552,6 +604,21 @@ long fov_region(long point_x, long point_y, const struct FOV *fov)
     return FieldOfViewRegion_WithinBounds;
 }
 
+static long route_distance(long dx, long dy)
+{
+    uint64_t square = (uint64_t)((int64_t)dx*dx) + (uint64_t)((int64_t)dy*dy);
+    if (square <= INT32_MAX) return LbSqrL((long)square);
+    // Integer sqrt, independent of host floating-point rounding.
+    uint64_t root = 0, bit = UINT64_C(1) << 62;
+    while (bit > square) bit >>= 2;
+    while (bit != 0) {
+        if (square >= root + bit) { square -= root + bit; root = (root >> 1) + bit; }
+        else root >>= 1;
+        bit >>= 2;
+    }
+    return (long)root;
+}
+
 long route_to_path(long ptfind_x, long ptfind_y, long ptstart_x, long ptstart_y, const int32_t *route, long wp_lim, struct Path *path, int32_t *total_len)
 {
     NAVIDBG(19,"Starting");
@@ -578,7 +645,7 @@ long route_to_path(long ptfind_x, long ptfind_y, long ptstart_x, long ptstart_y,
     wp_num = 0;
     if (wp_lim == 0)
     {
-      *total_len = LbSqrL((ptstart_x - ptfind_x) * (ptstart_x - ptfind_x) + (ptstart_y - ptfind_y) * (ptstart_y - ptfind_y));
+      *total_len = route_distance(ptstart_x - ptfind_x, ptstart_y - ptfind_y);
       path->waypoints[0].x = ptstart_x;
       path->waypoints[0].y = ptstart_y;
       wayPoints.waypoint_index_array[0] = 0;
@@ -624,8 +691,7 @@ long route_to_path(long ptfind_x, long ptfind_y, long ptstart_x, long ptstart_y,
       }
       if (edge2_region == FieldOfViewRegion_OutsideLeft)
       {
-        *total_len += LbSqrL((fov_AC.tipB.x - fov_AC.tipA.x) * (fov_AC.tipB.x - fov_AC.tipA.x)
-            + (fov_AC.tipB.y - fov_AC.tipA.y) * (fov_AC.tipB.y - fov_AC.tipA.y));
+        *total_len += route_distance(fov_AC.tipB.x - fov_AC.tipA.x, fov_AC.tipB.y - fov_AC.tipA.y);
         fov_AC.tipA.x = fov_AC.tipB.x;
         path->waypoints[wp_num].x = fov_AC.tipB.x;
         path->waypoints[wp_num].y = fov_AC.tipB.y;
@@ -644,8 +710,7 @@ long route_to_path(long ptfind_x, long ptfind_y, long ptstart_x, long ptstart_y,
       } else
       if (edge1_region == FieldOfViewRegion_OutsideRight)
       {
-        *total_len += LbSqrL((fov_AC.tipC.x - fov_AC.tipA.x) * (fov_AC.tipC.x - fov_AC.tipA.x)
-            + (fov_AC.tipC.y - fov_AC.tipA.y) * (fov_AC.tipC.y - fov_AC.tipA.y));
+        *total_len += route_distance(fov_AC.tipC.x - fov_AC.tipA.x, fov_AC.tipC.y - fov_AC.tipA.y);
         fov_AC.tipA.x = fov_AC.tipC.x;
         path->waypoints[wp_num].x = fov_AC.tipC.x;
         path->waypoints[wp_num].y = fov_AC.tipC.y;
@@ -668,8 +733,7 @@ long route_to_path(long ptfind_x, long ptfind_y, long ptstart_x, long ptstart_y,
         ERRORLOG("Exceeded max path length - gate_route_to_coords");
         wp_num = ARID_PATH_WAYPOINTS_COUNT - 1;
     }
-    *total_len += LbSqrL((ptstart_x - fov_AC.tipA.x) * (ptstart_x - fov_AC.tipA.x)
-        + (ptstart_y - fov_AC.tipA.y) * (ptstart_y - fov_AC.tipA.y));
+    *total_len += route_distance(ptstart_x - fov_AC.tipA.x, ptstart_y - fov_AC.tipA.y);
     path->waypoints[wp_num].x = ptstart_x;
     path->waypoints[wp_num].y = ptstart_y;
     wayPoints.waypoint_index_array[wp_num] = wp_lim;
@@ -1833,7 +1897,7 @@ long triangle_route_do_fwd(long ttriA, long ttriB, int32_t *route, int32_t *rout
         return -1;
     }
     long i;
-    i = copy_tree_to_route(ttriA, ttriB, route, TRIANLGLES_COUNT+1);
+    i = copy_tree_to_route(ttriA, ttriB, route, TREE_ROUTE_LEN);
     if (i < 0) {
         erstat_inc(ESE_BadRouteTree);
         ERRORLOG("route length overflow");
@@ -1901,7 +1965,7 @@ long triangle_route_do_bak(long ttriA, long ttriB, int32_t *route, int32_t *rout
         return -1;
     }
     long i;
-    i = copy_tree_to_route(ttriA, ttriB, route, TRIANLGLES_COUNT+1);
+    i = copy_tree_to_route(ttriA, ttriB, route, TREE_ROUTE_LEN);
     if (i < 0) {
         erstat_inc(ESE_BadRouteTree);
         ERRORLOG("route length overflow");
@@ -1916,15 +1980,14 @@ long triangle_route_do_bak(long ttriA, long ttriB, int32_t *route, int32_t *rout
 // the same source triangle can share it when moving to the same target.
 typedef long (*TriangleSearch)(long, long, int32_t *, int32_t *);
 
-static unsigned int route_search_bucket(const struct RouteSearchKey *k)
+static uint32_t route_search_hash(const struct RouteSearchKey *k)
 {
     uint32_t h = 2166136261u;
     const uint32_t parts[] = {k->from, k->to, k->sx, k->sy, k->mode, k->allies};
     for (unsigned int i = 0; i < sizeof(parts)/sizeof(parts[0]); i++)
         h = (h ^ parts[i]) * 16777619u;
     h ^= h >> 16;
-    // Non-power-of-two set count: use the full hash and constant modulo.
-    return h % ROUTE_CACHE_SETS;
+    return h;
 }
 
 static TbBool route_search_key_equal(const struct RouteSearchKey *a, const struct RouteSearchKey *b)
@@ -1933,21 +1996,86 @@ static TbBool route_search_key_equal(const struct RouteSearchKey *a, const struc
         a->sx == b->sx && a->sy == b->sy && a->mode == b->mode && a->allies == b->allies;
 }
 
-static TbBool route_search_doors_still_open(const struct RouteSearchEntry *entry, TbBool backward)
+static TbBool route_search_doors_still_open(const int32_t *triangles, unsigned count, TbBool backward)
 {
     // Strict searches also use live door rules. Recheck every entered door,
     // including the final one; do not confuse a combat route with a walkable one.
     if (physical_route_creature == NULL) return true;
-    for (unsigned int i = 1; i < entry->count; i++)
+    for (unsigned int i = 1; i < count; i++)
     {
-        long tri = entry->triangles[backward ? i-1 : i];
+        long tri = triangles[backward ? i-1 : i];
         if (!physical_triangle_door_allowed(tri)) return false;
     }
     return true;
 }
 
+static TbBool long_route_entry_live(const struct LongRouteEntry *entry, uint32_t revision)
+{
+    return entry->count > ROUTE_CACHE_TRIANGLES && entry->key.revision == revision &&
+        entry->offset / LONG_ROUTE_BLOCK_WORDS < LONG_ROUTE_BLOCKS &&
+        entry->offset % LONG_ROUTE_BLOCK_WORDS + entry->count <= LONG_ROUTE_BLOCK_WORDS &&
+        entry->generation == long_route_generation[entry->offset / LONG_ROUTE_BLOCK_WORDS];
+}
+
+static int32_t *long_route_data(uint32_t offset)
+{
+    return &long_route_arena[offset / LONG_ROUTE_BLOCK_WORDS][offset % LONG_ROUTE_BLOCK_WORDS];
+}
+
+static long long_route_lookup(const struct RouteSearchKey *key, uint32_t hash, TbBool backward,
+    int32_t *route, int32_t *cost)
+{
+    struct LongRouteEntry *set = long_route_cache[hash % LONG_ROUTE_SETS];
+    for (unsigned i=0; i<LONG_ROUTE_WAYS; ++i) {
+        struct LongRouteEntry *e = &set[i];
+        if (!long_route_entry_live(e,key->revision) || !route_search_key_equal(&e->key,key)) continue;
+        const int32_t *data = long_route_data(e->offset);
+        if (!route_search_doors_still_open(data,e->count,backward)) {
+            e->count=0; route_cache_stats.door_rejects++; return -1;
+        }
+        memcpy(route,data,e->count*sizeof(*route)); *cost=e->cost;
+        route_cache_stats.hits++; route_cache_stats.long_hits++;
+        return (long)e->count-1;
+    }
+    return -1;
+}
+
+static void long_route_store(const struct RouteSearchKey *key, uint32_t hash,
+    const int32_t *route, unsigned count, int32_t cost)
+{
+    if (count <= ROUTE_CACHE_TRIANGLES || count > TREE_ROUTE_LEN) return;
+    if (long_route_generation[long_route_block] == 0) long_route_generation[long_route_block]=1;
+    if (long_route_used + count > LONG_ROUTE_BLOCK_WORDS) {
+        long_route_block=(long_route_block+1)%LONG_ROUTE_BLOCKS;
+        long_route_used=0;
+        if (long_route_generation[long_route_block] != 0) route_cache_stats.long_block_reuses++;
+        if (++long_route_generation[long_route_block] == 0) {
+            memset(long_route_cache,0,sizeof(long_route_cache));
+            long_route_generation[long_route_block]=1;
+        }
+    }
+    unsigned bucket=hash % LONG_ROUTE_SETS;
+    struct LongRouteEntry *set=long_route_cache[bucket], *replace=NULL;
+    for (unsigned i=0; i<LONG_ROUTE_WAYS; ++i) {
+        if (long_route_entry_live(&set[i],key->revision) && route_search_key_equal(&set[i].key,key)) {
+            replace=&set[i]; break;
+        }
+        if (!replace && !long_route_entry_live(&set[i],key->revision)) replace=&set[i];
+    }
+    if (!replace) {
+        replace=&set[long_route_next[bucket]];
+        long_route_next[bucket]=(long_route_next[bucket]+1)%LONG_ROUTE_WAYS;
+        route_cache_stats.long_evictions++;
+    }
+    uint32_t offset=long_route_block*LONG_ROUTE_BLOCK_WORDS+long_route_used;
+    memcpy(long_route_data(offset),route,count*sizeof(*route));
+    *replace=(struct LongRouteEntry){*key,cost,offset,long_route_generation[long_route_block],(uint16_t)count};
+    long_route_used+=count;
+    route_cache_stats.stores++; route_cache_stats.long_stores++;
+}
+
 static long cached_triangle_search(long from, long to, int32_t *route, int32_t *cost,
-    int radius, TbBool backward, TriangleSearch search)
+    int radius, TbBool backward, TbBool quality, TriangleSearch search)
 {
     route_cache_report_if_due();
     if (radius < CreatureRadius_Small || radius > CreatureRadius_Large ||
@@ -1968,7 +2096,11 @@ static long cached_triangle_search(long from, long to, int32_t *route, int32_t *
         (uint32_t)(owner_player_navigating + 1) | ((uint32_t)radius << 8) |
         ((uint32_t)(nav_thing_can_travel_over_lava != 0) << 12) |
         ((uint32_t)(physical_route_creature != NULL) << 13) | ((uint32_t)(backward != 0) << 14), allies};
-    unsigned int bucket = route_search_bucket(&key);
+    // Centroid A* depends on triangle IDs, not the exact starting subtile.
+    // Never use this relaxed key for the original greedy search.
+    if (quality) { key.sx=0; key.sy=0; key.mode |= 1u<<15; }
+    uint32_t hash=route_search_hash(&key);
+    unsigned int bucket = hash % ROUTE_CACHE_SETS;
     struct RouteSearchEntry *set = route_search_cache[bucket];
     struct RouteSearchEntry *replace = NULL;
     for (unsigned int i = 0; i < ROUTE_CACHE_WAYS; i++)
@@ -1981,7 +2113,7 @@ static long cached_triangle_search(long from, long to, int32_t *route, int32_t *
         }
         if (route_search_key_equal(&entry->key, &key))
         {
-            if (route_search_doors_still_open(entry, backward))
+            if (route_search_doors_still_open(entry->triangles, entry->count, backward))
             {
                 memcpy(route, entry->triangles, entry->count * sizeof(route[0]));
                 *cost = entry->cost;
@@ -1995,8 +2127,11 @@ static long cached_triangle_search(long from, long to, int32_t *route, int32_t *
             break;
         }
     }
+    long cached_long=long_route_lookup(&key,hash,backward,route,cost);
+    if (cached_long >= 0) return cached_long;
     struct WorkerNegativeRoute *negative = NULL;
-    if (physical_route_creature != NULL && thing_is_creature_digger(physical_route_creature))
+    // A bounded quality search failing is not a proof of unreachability.
+    if (!quality && physical_route_creature != NULL && thing_is_creature_digger(physical_route_creature))
     {
         negative = &worker_negative_cache[bucket % WORKER_NEGATIVE_CACHE_SIZE];
         GameTurn now = get_gameturn();
@@ -2023,8 +2158,11 @@ static long cached_triangle_search(long from, long to, int32_t *route, int32_t *
     }
     else if (negative != NULL && negative->valid && route_search_key_equal(&negative->key, &key))
         negative->valid = false;
-    if (length >= ROUTE_CACHE_TRIANGLES) route_cache_stats.long_routes++;
-    // Do not store failures or truncate long paths in the positive cache.
+    if (length >= ROUTE_CACHE_TRIANGLES) {
+        route_cache_stats.long_routes++;
+        long_route_store(&key,hash,route,(unsigned)length+1,*cost);
+    }
+    // Do not store failures or truncate paths in either positive cache.
     if (length >= 0 && length < ROUTE_CACHE_TRIANGLES)
     {
         if (replace == NULL)
@@ -2051,6 +2189,128 @@ static long cached_triangle_search(long from, long to, int32_t *route, int32_t *
  * @param routecost Pointer where the tree route cost is returned.
  * @return
  */
+// Bounded A* alternative; integer octile distances between triangle centroids (scaled by 3).
+static uint32_t ast_gen, ast_seen[TRIANLGLES_COUNT], ast_g[TRIANLGLES_COUNT], ast_f[TRIANLGLES_COUNT];
+static int32_t ast_parent[TRIANLGLES_COUNT], ast_pos[TRIANLGLES_COUNT], ast_heap[TRIANLGLES_COUNT+1];
+static int ast_n;
+#define QUALITY_SEARCH_LIMIT 4096u
+static int32_t hybrid_route[TREE_ROUTE_LEN];
+static void ast_center(int t, int *x, int *y)
+{
+    const struct Triangle *tri=get_triangle(t);
+    *x=*y=0;
+    for (int j=0;j<3;++j) {
+        const struct Point *p=point_get(tri->points[j]);
+        *x+=p->x; *y+=p->y;
+    }
+}
+
+static uint32_t ast_dist(int x, int y, int a, int b)
+{
+    unsigned dx=abs(x-a), dy=abs(y-b);
+    return max(dx,dy)*10+min(dx,dy)*4;
+}
+
+static TbBool ast_less(int a, int b)
+{
+    if (ast_f[a]!=ast_f[b]) return ast_f[a]<ast_f[b];
+    if (ast_g[a]!=ast_g[b]) return ast_g[a]>ast_g[b];
+    return a<b;
+}
+
+// Heap positions provide decrease-key without duplicate queue entries.
+static void ast_up(int t)
+{
+    int i=ast_pos[t];
+    if (i<=0) i=++ast_n;
+    while (i>1 && ast_less(t,ast_heap[i/2])) {
+        ast_heap[i]=ast_heap[i/2];
+        ast_pos[ast_heap[i]]=i;
+        i/=2;
+    }
+    ast_heap[i]=t; ast_pos[t]=i;
+}
+
+static int ast_pop(void)
+{
+    int t=ast_heap[1], v=ast_heap[ast_n--], i=1;
+    ast_pos[t]=-1;
+    if (!ast_n) return t;
+    while (i*2<=ast_n) {
+        int j=i*2;
+        if (j<ast_n && ast_less(ast_heap[j+1],ast_heap[j])) ++j;
+        if (!ast_less(ast_heap[j],v)) break;
+        ast_heap[i]=ast_heap[j]; ast_pos[ast_heap[i]]=i; i=j;
+    }
+    ast_heap[i]=v; ast_pos[v]=i;
+    return t;
+}
+
+static long quality_triangle_search(long from, long to, int32_t *route, int32_t *cost)
+{
+    route_cache_stats.quality_searches++;
+    unsigned expanded=0;
+    if (++ast_gen==0) { memset(ast_seen,0,sizeof(ast_seen)); ast_gen=1; }
+    ast_n=0;
+    tags_init(); triangulation_border_tag();
+    int gx,gy,tx,ty;
+    ast_center(from,&gx,&gy); ast_center(to,&tx,&ty);
+    ast_seen[to]=ast_gen; ast_g[to]=0; ast_f[to]=ast_dist(tx,ty,gx,gy);
+    ast_parent[to]=to; ast_pos[to]=0; ast_up(to);
+    // Search backwards from the destination, using the original forward
+    // transition permissions, including radius fit and live strict doors.
+    while (ast_n) {
+        int t=ast_pop();
+        if (t==from) {
+            long n=0;
+            for (int u=t;;u=ast_parent[u]) {
+                if (n>=TREE_ROUTE_LEN) return -1;
+                route[n++]=u;
+                if (u==to) break;
+            }
+            *cost=0;
+            return n-1;
+        }
+        if (expanded++>=QUALITY_SEARCH_LIMIT) {
+            route_cache_stats.quality_budget_exhausted++;
+            return -1;
+        }
+        const struct Triangle *tri=get_triangle(t);
+        ast_center(t,&tx,&ty);
+        for (int i=0;i<3;++i) {
+            int k=tri->tags[i];
+            if (k<0 || k>=TRIANLGLES_COUNT || is_current_tag(k) || triangle_is_invalid(get_triangle(k))) continue;
+            if (!fits_thro(t,i)) continue;
+            if (get_triangle_tree_alt(t)==NAV_COL_UNSET || get_triangle_tree_alt(k)==NAV_COL_UNSET) continue;
+            long rule=navigation_rule_for_triangles(k,t);
+            if (!rule) continue;
+            int kx,ky; ast_center(k,&kx,&ky);
+            uint32_t g=ast_g[t]+(ast_dist(tx,ty,kx,ky)+1)*(rule==NavigationRule_Special?16:1);
+            if (ast_seen[k]==ast_gen && g>=ast_g[k]) continue;
+            if (ast_seen[k]!=ast_gen) { ast_seen[k]=ast_gen; ast_pos[k]=0; }
+            ast_g[k]=g; ast_f[k]=g+ast_dist(kx,ky,gx,gy);
+            ast_parent[k]=t; ast_up(k);
+        }
+    }
+    return -1;
+}
+
+// Compare final polylines, not the number of triangles or A* centroid cost.
+static long quality_path_length(const int32_t *route, long count)
+{
+    struct Path path;
+    int32_t length;
+    route_to_path(tree_Ax8,tree_Ay8,tree_Bx8,tree_By8,route,count,&path,&length);
+    if (path.waypoints_num <= 0 || path.waypoints_num >= ARID_PATH_WAYPOINTS_COUNT) return LONG_MAX;
+    path_out_a_bit(&path,route);
+    long total=0,x=tree_Ax8,y=tree_Ay8;
+    for (long i=0;i<path.waypoints_num;++i) {
+        total+=route_distance(path.waypoints[i].x-x,path.waypoints[i].y-y);
+        x=path.waypoints[i].x; y=path.waypoints[i].y;
+    }
+    return total;
+}
+
 static long ma_triangle_route_impl(long ttriA, long ttriB, int32_t *routecost, int cache_radius)
 {
     long forward_route_length;
@@ -2067,7 +2327,7 @@ static long ma_triangle_route_impl(long ttriA, long ttriB, int32_t *routecost, i
     NAVIDBG(19,"Making forward route");
     rcost_fwd = 0;
     forward_route_length = cached_triangle_search(ttriA, ttriB, route_fwd, &rcost_fwd,
-        cache_radius, false, triangle_route_do_fwd);
+        cache_radius, false, false, triangle_route_do_fwd);
     if (forward_route_length == -1)
     {
         NAVIDBG(19,"No forward route");
@@ -2084,10 +2344,12 @@ static long ma_triangle_route_impl(long ttriA, long ttriB, int32_t *routecost, i
     NAVIDBG(19,"Making backward route");
     rcost_bak = 0;
     backward_route_length = cached_triangle_search(ttriB, ttriA, route_bak, &rcost_bak,
-        cache_radius, true, triangle_route_do_bak);
+        cache_radius, true, false, triangle_route_do_bak);
     if (backward_route_length == -1)
     {
         NAVIDBG(19,"No backward route");
+        tree_Bx8=tree_Ax8; tree_By8=tree_Ay8;
+        tree_Ax8=tx; tree_Ay8=ty;
         return -1;
     }
     route_to_path(tree_Ax8, tree_Ay8, tree_Bx8, tree_By8, route_bak, backward_route_length, &bak_path, &par_bak);
@@ -2099,23 +2361,39 @@ static long ma_triangle_route_impl(long ttriA, long ttriB, int32_t *routecost, i
     tree_By8 = ty;
     // Select a route
     NAVIDBG(19,"Selecting route");
-    if (par_fwd < par_bak)
-    {
-        for (size_t i = 0; i < sizeof(tree_route)/sizeof(tree_route[0]); i++)
-        {
-             tree_route[i] = route_fwd[i];
-        }
-        *routecost = rcost_fwd;
-        return forward_route_length;
-    } else
-    {
-        for (size_t i = 0; i <= (size_t) backward_route_length; i++)
-        {
-             tree_route[i] = route_bak[backward_route_length-i];
-        }
-        *routecost = rcost_bak;
-        return backward_route_length;
+    long selected;
+    if (par_fwd < par_bak) {
+        selected=forward_route_length;
+        memcpy(tree_route,route_fwd,(selected+1)*sizeof(*tree_route));
+        *routecost=rcost_fwd;
+    } else {
+        selected=backward_route_length;
+        for (long i=0;i<=selected;++i) tree_route[i]=route_bak[selected-i];
+        *routecost=rcost_bak;
     }
+    long direct=route_distance(tree_Ax8-tree_Bx8,tree_Ay8-tree_By8);
+    long length=min(par_fwd,par_bak);
+    if (cache_radius>=CreatureRadius_Small && cache_radius<=CreatureRadius_Large &&
+        nav_rulesA2B==navigation_rule_normal && ttriA!=ttriB &&
+        (int64_t)length*100>(int64_t)direct*135 && length-direct>3*3*COORD_PER_STL) {
+        route_cache_stats.quality_requests++;
+        uint64_t hits=route_cache_stats.hits;
+        int32_t alternative_cost=0;
+        long alt=cached_triangle_search(ttriA,ttriB,hybrid_route,&alternative_cost,
+            cache_radius,false,true,quality_triangle_search);
+        route_cache_stats.quality_hits+=route_cache_stats.hits-hits;
+        if (alt>=0) {
+            long original=quality_path_length(tree_route,selected);
+            long candidate=quality_path_length(hybrid_route,alt);
+            if (candidate!=LONG_MAX && original!=LONG_MAX && candidate+COORD_PER_STL<original) {
+                memcpy(tree_route,hybrid_route,(alt+1)*sizeof(*tree_route));
+                *routecost=alternative_cost;
+                route_cache_stats.quality_accepts++;
+                selected=alt;
+            }
+        }
+    }
+    return selected;
 }
 
 long ma_triangle_route(long ttriA, long ttriB, int32_t *routecost)
@@ -2180,6 +2458,265 @@ long ariadne_creature_blocked_by_wall_at(struct Thing *thing, const struct Coord
     return ret;
 }
 
+// 1.29: bounded execution-path refinement. The funnel operates on point
+// centres; the moving creature occupies a square. These geometric corrections
+// are for actual execution, not bulk reachability/distance queries. If a local
+// correction cannot be verified, keep the old route (including door attacks).
+#define TRAJECTORY_CELL_BUDGET 2048
+#define TRAJECTORY_SHORTCUT_BUDGET 4096
+#define TRAJECTORY_SHORTCUT_LOOKAHEAD 5
+#define TRAJECTORY_MAX_FIXES 2
+#define TRAJECTORY_MAX_LOCAL_SPAN 4
+#define TRAJECTORY_CENTER (COORD_PER_STL/2)
+
+enum TrajectoryClearance { Trajectory_Clear, Trajectory_Wall, Trajectory_Unsupported };
+struct TrajectoryHit {
+    struct PathWayPoint first, last; // subtile coordinates
+};
+
+static long trajectory_decode_axis(long raw, long radius)
+{
+    long offset = raw & (COORD_PER_STL-1);
+    long base = (raw + 1) & ~(COORD_PER_STL-1);
+    if (offset == COORD_PER_STL-1) return base-radius-1;
+    if (offset != 0) return base+radius;
+    return base;
+}
+
+static TbBool trajectory_is_exact_center(long x, long y)
+{
+    // Legacy funnel intermediates are vertices (multiples of 256) nudged by
+    // -1/0/+1 in path_out_a_bit. A pair of centre offsets is unambiguous.
+    return (x & (COORD_PER_STL-1)) == TRAJECTORY_CENTER &&
+           (y & (COORD_PER_STL-1)) == TRAJECTORY_CENTER;
+}
+
+static struct PathWayPoint trajectory_decode(struct PathWayPoint raw, long radius, TbBool final)
+{
+    if (!final && !trajectory_is_exact_center(raw.x, raw.y)) {
+        raw.x = trajectory_decode_axis(raw.x, radius);
+        raw.y = trajectory_decode_axis(raw.y, radius);
+    }
+    return raw;
+}
+
+static enum TrajectoryClearance trajectory_cell(const struct Thing *thing, long x, long y, unsigned floor, TbBool verify_physical)
+{
+    if (x < 0 || y < 0 || x >= game.navigation_map_size_x || y >= game.navigation_map_size_y)
+        return Trajectory_Unsupported;
+    NavColour colour = get_navigation_map(x, y);
+    if (colour & NAVMAP_UNSAFE_SURFACE) return Trajectory_Unsupported;
+    if (colour & NAVMAP_PHYSICAL_DOOR) {
+        // Do not shortcut a combat route past a door or change lock policy.
+        struct Thing *door = get_door_for_position(x, y);
+        if (thing_is_invalid(door) || !door_will_open_for_thing(door, thing))
+            return Trajectory_Unsupported;
+    } else if (colour & NAVMAP_OWNERSELECT_MASK) {
+        return Trajectory_Unsupported;
+    }
+    unsigned h = colour & NAVMAP_FLOORHEIGHT_MASK;
+    if (h == NAVMAP_FLOORHEIGHT_MAX) return Trajectory_Wall;
+    // Refine level ground only. Leave water/steps/other special terrain to
+    // the existing route and movement implementation.
+    if (h != floor) return Trajectory_Unsupported;
+    // Only candidates pay for an additional real floor/ceiling check.
+    // An allied unlocked door is deliberately allowed to open on approach.
+    if (verify_physical && !(colour & NAVMAP_PHYSICAL_DOOR) &&
+        map_is_solid_at_height(x,y,floor*COORD_PER_STL,floor*COORD_PER_STL+thing->clipbox_size_z))
+        return Trajectory_Unsupported;
+    return Trajectory_Clear;
+}
+
+// Enumerate exactly the subtiles touched by the swept square, using strips
+// perpendicular to the dominant axis. Rational bounds avoid rounding a
+// clear segment into an adjacent wall.
+// A long clear line costs O(length in subtiles), never O(bounding-box area).
+static enum TrajectoryClearance trajectory_segment(const struct Thing *thing,
+    struct PathWayPoint a, struct PathWayPoint b, long radius, unsigned floor,
+    int *budget, struct TrajectoryHit *hit)
+{
+    if (a.x < radius || a.y < radius || b.x < radius || b.y < radius ||
+        a.x + radius >= (long)game.navigation_map_size_x * COORD_PER_STL ||
+        b.x + radius >= (long)game.navigation_map_size_x * COORD_PER_STL ||
+        a.y + radius >= (long)game.navigation_map_size_y * COORD_PER_STL ||
+        b.y + radius >= (long)game.navigation_map_size_y * COORD_PER_STL)
+        return Trajectory_Unsupported;
+    TbBool transpose = labs(b.x-a.x) > labs(b.y-a.y);
+    if (transpose) {
+        long v = a.x; a.x = a.y; a.y = v;
+        v = b.x; b.x = b.y; b.y = v;
+    }
+    TbBool reverse = a.y > b.y;
+    if (reverse) { struct PathWayPoint t = a; a = b; b = t; }
+    long dy = b.y-a.y;
+    enum TrajectoryClearance result = Trajectory_Clear;
+    for (long row = (a.y-radius)/COORD_PER_STL; row <= (b.y+radius)/COORD_PER_STL; ++row) {
+        long col_lo = (min(a.x,b.x)-radius)/COORD_PER_STL;
+        long col_hi = (max(a.x,b.x)+radius)/COORD_PER_STL;
+        if (dy && a.x != b.x) {
+            long t0 = max(0, row*COORD_PER_STL-radius-a.y);
+            long t1 = min(dy, (row+1)*COORD_PER_STL-1+radius-a.y);
+            int64_t p = (int64_t)a.x*(dy-t0) + (int64_t)b.x*t0;
+            int64_t q = (int64_t)a.x*(dy-t1) + (int64_t)b.x*t1;
+            int64_t denom = (int64_t)dy*COORD_PER_STL;
+            // A cell occupies [col*256, col*256+255]. Use exact ceil/floor
+            // on the rational x interval, expanded by the creature radius.
+            col_lo = (min(p,q)-(int64_t)(radius+COORD_PER_STL-1)*dy+denom-1)/denom;
+            col_hi = (max(p,q)+(int64_t)radius*dy)/denom;
+        }
+        for (long col = col_lo; col <= col_hi; ++col) {
+            if (*budget <= 0) return Trajectory_Unsupported;
+            --*budget;
+            long x = transpose ? row : col, y = transpose ? col : row;
+            enum TrajectoryClearance cell = trajectory_cell(thing,x,y,floor,hit==NULL);
+            if (cell == Trajectory_Unsupported) return cell;
+            if (cell == Trajectory_Wall) {
+                if (!hit) return cell;
+                struct PathWayPoint pt = {x,y};
+                if (result == Trajectory_Clear) hit->first = pt;
+                hit->last = pt;
+                result = cell;
+            }
+        }
+    }
+    if (reverse && result == Trajectory_Wall && hit) {
+        struct PathWayPoint t = hit->first; hit->first = hit->last; hit->last = t;
+    }
+    return result;
+}
+
+static long trajectory_cost(struct PathWayPoint a, struct PathWayPoint b)
+{
+    long dx = labs(a.x-b.x), dy = labs(a.y-b.y);
+    return max(dx,dy) + min(dx,dy)/2;
+}
+
+static TbBool trajectory_same_point(struct PathWayPoint a, struct PathWayPoint b)
+{
+    return a.x == b.x && a.y == b.y;
+}
+
+// Candidate centres in the immediate neighbourhood of the offending wall.
+// Verify the entire new segment before accepting it, never search the map.
+static int trajectory_candidates(const struct Thing *thing, struct PathWayPoint wall,
+    struct PathWayPoint endpoint, long radius, unsigned floor, int *budget,
+    struct PathWayPoint out[8])
+{
+    int count = 0;
+    for (int dy=-1; dy<=1; ++dy) for (int dx=-1; dx<=1; ++dx) {
+        if ((!dx && !dy) || *budget <= 0) continue;
+        struct PathWayPoint p = {(wall.x+dx)*COORD_PER_STL+TRAJECTORY_CENTER,
+                                 (wall.y+dy)*COORD_PER_STL+TRAJECTORY_CENTER};
+        if (trajectory_same_point(p,endpoint)) continue;
+        --*budget;
+        if (trajectory_cell(thing,wall.x+dx,wall.y+dy,floor,false) != Trajectory_Clear) continue;
+        if (trajectory_segment(thing,endpoint,p,radius,floor,budget,NULL) == Trajectory_Clear)
+            out[count++] = p;
+    }
+    return count;
+}
+
+static int trajectory_detour(const struct Thing *thing, struct PathWayPoint a,
+    struct PathWayPoint b, struct TrajectoryHit hit, long radius, unsigned floor,
+    int *budget, struct PathWayPoint out[2])
+{
+    if (labs(hit.first.x-hit.last.x) > TRAJECTORY_MAX_LOCAL_SPAN ||
+        labs(hit.first.y-hit.last.y) > TRAJECTORY_MAX_LOCAL_SPAN) return 0;
+    struct PathWayPoint from[8], to[8];
+    int nf = trajectory_candidates(thing,hit.first,a,radius,floor,budget,from);
+    int nt = trajectory_candidates(thing,hit.last,b,radius,floor,budget,to);
+    // Reject excessive detours. The original route remains the fallback.
+    long best = trajectory_cost(a,b) + 2*COORD_PER_STL + 1;
+    int count = 0;
+    for (int i=0; i<nf; ++i) for (int j=0; j<nt; ++j) {
+        long cost = trajectory_cost(a,from[i]) + trajectory_cost(from[i],to[j]) + trajectory_cost(to[j],b);
+        if (cost >= best) continue;
+        if (!trajectory_same_point(from[i],to[j]) &&
+            trajectory_segment(thing,from[i],to[j],radius,floor,budget,NULL) != Trajectory_Clear) continue;
+        best = cost;
+        out[0] = from[i]; out[1] = to[j];
+        count = trajectory_same_point(from[i],to[j]) ? 1 : 2;
+    }
+    return count;
+}
+
+static void trajectory_refine_execution_path(const struct Thing *thing, struct Path *path)
+{
+    if (path->waypoints_num <= 0 || path->waypoints_num >= ARID_PATH_WAYPOINTS_COUNT) return;
+    long radius = thing_nav_sizexy(thing)/2;
+    // Current creature models fit within one subtile. Larger models retain
+    // legacy routing; the centre-candidate method is not suitable for them.
+    if (radius <= 0 || radius >= TRAJECTORY_CENTER) return;
+    int budget = TRAJECTORY_CELL_BUDGET, fixes = 0, added = 0;
+    struct PathWayPoint a = path->start;
+    route_cache_stats.trajectory_routes++;
+    TbBool timed = (route_cache_stats.trajectory_routes % ROUTE_CACHE_TIMING_SAMPLE) == 0;
+    uint64_t started = timed ? SDL_GetPerformanceCounter() : 0;
+    // Prefer a physically verified direct line or a shorter prefix. Use a
+    // separate budget, so a failed shortcut cannot consume the RC1 local
+    // correction budget. Leave the waypoint's original encoding intact.
+    int shortcut_budget=TRAJECTORY_SHORTCUT_BUDGET;
+    if (path->waypoints_num>1) {
+        struct PathWayPoint end=path->waypoints[path->waypoints_num-1];
+        if (trajectory_segment(thing,a,end,radius,1,&shortcut_budget,NULL)==Trajectory_Clear) {
+            path->waypoints[0]=end;
+            path->waypoints_num=1;
+            route_cache_stats.trajectory_shortcuts++;
+        } else {
+            struct PathWayPoint anchor=a;
+            for (long i=0; i+1<path->waypoints_num && i<ARID_WAYPOINTS_COUNT && shortcut_budget>0; ++i) {
+                long last=min(path->waypoints_num-1,i+TRAJECTORY_SHORTCUT_LOOKAHEAD);
+                for (long j=last;j>i;--j) {
+                    // The initial full-length attempt already failed.
+                    if (i==0 && j==path->waypoints_num-1) continue;
+                    struct PathWayPoint target=trajectory_decode(path->waypoints[j],radius,j==path->waypoints_num-1);
+                    if (trajectory_segment(thing,anchor,target,radius,1,&shortcut_budget,NULL)!=Trajectory_Clear) {
+                        if (shortcut_budget<=0) break;
+                        continue;
+                    }
+                    memmove(&path->waypoints[i],&path->waypoints[j],
+                        (path->waypoints_num-j)*sizeof(path->waypoints[0]));
+                    path->waypoints_num-=j-i;
+                    route_cache_stats.trajectory_shortcuts++;
+                    break;
+                }
+                anchor=trajectory_decode(path->waypoints[i],radius,i==path->waypoints_num-1);
+            }
+        }
+    }
+    route_cache_stats.trajectory_shortcut_checks+=TRAJECTORY_SHORTCUT_BUDGET-shortcut_budget;
+    for (long i=0; i<path->waypoints_num && i<ARID_WAYPOINTS_COUNT && budget>0; ++i) {
+        struct PathWayPoint b = trajectory_decode(path->waypoints[i],radius,i==path->waypoints_num-1);
+        if (a.x < 0 || a.y < 0 || b.x < 0 || b.y < 0) break;
+        // Ordinary ground (height 1) is the intended scope. No new terrain
+        // permissions or assumptions about step-up/down and flying.
+        struct TrajectoryHit hit;
+        enum TrajectoryClearance clearance = trajectory_segment(thing,a,b,radius,1,&budget,&hit);
+        if (clearance == Trajectory_Wall) route_cache_stats.trajectory_wall_segments++;
+        if (clearance == Trajectory_Wall && fixes < TRAJECTORY_MAX_FIXES && i+2 < ARID_WAYPOINTS_COUNT) {
+            struct PathWayPoint detour[2];
+            int n = trajectory_detour(thing,a,b,hit,radius,1,&budget,detour);
+            if (n && path->waypoints_num+n < ARID_PATH_WAYPOINTS_COUNT) {
+                memmove(&path->waypoints[i+n],&path->waypoints[i],
+                    (path->waypoints_num-i)*sizeof(path->waypoints[0]));
+                for (int j=0; j<n; ++j) path->waypoints[i+j] = detour[j];
+                path->waypoints_num += n;
+                i += n; ++fixes; added += n;
+            }
+        }
+        a = b;
+        if (fixes >= TRAJECTORY_MAX_FIXES) break;
+    }
+    route_cache_stats.trajectory_cell_checks += TRAJECTORY_CELL_BUDGET-budget;
+    route_cache_stats.trajectory_fixed_segments += fixes;
+    route_cache_stats.trajectory_added_points += added;
+    if (budget <= 0) route_cache_stats.trajectory_budget_exhausted++;
+    if (timed) {
+        route_cache_stats.trajectory_timed_routes++;
+        route_cache_stats.trajectory_counter_ticks += SDL_GetPerformanceCounter()-started;
+    }
+}
+
 void ariadne_pull_out_waypoint(const struct Thing *thing, const struct Ariadne *arid, long wpoint_id, struct Coord3d *pos)
 {
     const struct Coord2d *wp;
@@ -2191,7 +2728,7 @@ void ariadne_pull_out_waypoint(const struct Thing *thing, const struct Ariadne *
         return;
     }
     wp = &arid->waypoints[wpoint_id];
-    if (arid->total_waypoints-wpoint_id == 1)
+    if (arid->total_waypoints-wpoint_id == 1 || trajectory_is_exact_center(wp->x.val,wp->y.val))
     {
         pos->x.val = wp->x.val;
         pos->y.val = wp->y.val;
@@ -2493,6 +3030,7 @@ AriadneReturn ariadne_init_wallhug(struct Thing *thing, struct Ariadne *arid, st
         return AridRet_OK;
     }
     arid->update_state = AridUpSt_Wallhug;
+    route_cache_stats.trajectory_wallhug_starts++;
     arid->next_position.x.val = thing->mappos.x.val + distance_with_angle_to_coord_x(arid->move_speed, arid->wallhug_angle);
     arid->next_position.y.val = thing->mappos.y.val + distance_with_angle_to_coord_y(arid->move_speed, arid->wallhug_angle);
     arid->next_position.z.val = get_thing_height_at(thing, &arid->next_position);
@@ -2857,6 +3395,8 @@ AriadneReturn ariadne_prepare_creature_route_to_target_f(const struct Thing *thi
     // Reset globals
     nav_thing_can_travel_over_lava = 0;
     owner_player_navigating = -1;
+    // Refine only a route that will actually be executed.
+    trajectory_refine_execution_path(thing, &path);
     // Fill the Ariadne struct
     arid->startpos.x.val = srcpos->x.val;
     arid->startpos.y.val = srcpos->y.val;
