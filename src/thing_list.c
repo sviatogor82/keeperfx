@@ -3724,7 +3724,22 @@ struct Thing *get_creature_near(MapCoord pos_x, MapCoord pos_y)
     return get_thing_near_revealed_map_block_with_filter(pos_x, pos_y, filter, &param);
 }
 
-/** Finds creature on all subtiles around given position, who belongs to given player or allied one.
+// Only mobile creatures can request automatic door opening. In particular,
+// an unconscious defender must not hold an enemy-facing door open forever.
+// Keep the generic allied-creature filter for support counts and other callers.
+static long door_opener_filter(const struct Thing *thing, MaxTngFilterParam param, long maximizer)
+{
+    long result = anywhere_thing_filter_is_of_class_and_model_and_owned_by_or_allied_with(thing, param, maximizer);
+    if (result < 0)
+        return result;
+    if (creature_is_being_unconscious(thing) || creature_is_dying(thing) ||
+        thing_is_picked_up(thing) || thing_is_dragged_or_pulled(thing) ||
+        creature_is_kept_in_custody_by_enemy(thing))
+        return -1;
+    return result;
+}
+
+/** Finds a creature eligible to open a door, belonging to the given player or an ally.
  *
  * @param pos_x Position to search around X coord.
  * @param pos_y Position to search around Y coord.
@@ -3735,7 +3750,7 @@ struct Thing *get_creature_near(MapCoord pos_x, MapCoord pos_y)
 struct Thing *get_creature_in_range_and_owned_by_or_allied_with(MapCoord pos_x, MapCoord pos_y, MapSubtlDelta distance_stl, PlayerNumber plyr_idx)
 {
     SYNCDBG(19,"Starting");
-    Thing_Maximizer_Filter filter = anywhere_thing_filter_is_of_class_and_model_and_owned_by_or_allied_with;
+    Thing_Maximizer_Filter filter = door_opener_filter;
     struct CompoundTngFilterParam param;
     param.class_id = TCls_Creature;
     param.model_id = CREATURE_ANY;
