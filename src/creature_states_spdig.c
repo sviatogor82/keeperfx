@@ -1347,7 +1347,8 @@ TbBool worker_recheck_delivery(struct Thing *worker, TbBool movement_failed)
         if (same) { watch->turn = now; return false; }
         // Rebuild the remaining route to the current destination only on
         // invalidation / first observation (including a loaded save).
-        if (!thing_in_wall_at(worker, dest) &&
+        if (!ariadne_worker_route_disconnected(worker,&worker->mappos,dest) &&
+            !thing_in_wall_at(worker, dest) &&
             creature_can_navigate_to_with_storage(worker, dest, NavRtF_Physical)) {
             ctrl->move_flags = NavRtF_Physical;
             *watch = (struct WorkerDeliveryWatch){revision, now, worker->creation_turn,

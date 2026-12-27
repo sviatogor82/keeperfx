@@ -269,6 +269,18 @@ long ariadne_creature_route_length_f(const struct Thing *thing, const struct Coo
     const struct Coord3d *dstpos, AriadneRouteFlags flags, const char *func_name);
 long ariadne_position_triangle(const struct Coord3d *pos);
 uint32_t ariadne_route_query_revision(void);
+#define WORKER_ACCESS_RETRY_TURNS 30u
+// Non-serialized, conservative shared accessibility. Query lifetime: one
+// synchronous dispatch/room scan, no intervening map mutation or load.
+struct WorkerAccessQuery {
+    uint32_t *parent;
+    uint32_t source;
+    int32_t width, height;
+};
+uint32_t ariadne_worker_access_epoch(void);
+struct WorkerAccessQuery ariadne_worker_access_query(const struct Thing *thing, const struct Coord3d *src);
+TbBool ariadne_worker_access_disconnected(const struct WorkerAccessQuery *query, const struct Coord3d *dst);
+TbBool ariadne_worker_route_disconnected(const struct Thing *thing, const struct Coord3d *src, const struct Coord3d *dst);
 AriadneReturn ariadne_invalidate_creature_route(struct Thing *thing);
 
 TbBool navigation_points_connected(struct Coord3d *pt1, struct Coord3d *pt2);

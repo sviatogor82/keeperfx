@@ -111,7 +111,7 @@ _Static_assert(sizeof(long_route_cache)+sizeof(long_route_next)+sizeof(long_rout
 // 1.27: short-lived failures only for physical worker routes. Exact key,
 // separate bounded table; never suppress or store failures for ordinary combat.
 #define WORKER_NEGATIVE_CACHE_SIZE 4096u
-#define WORKER_NEGATIVE_CACHE_TURNS 8u
+#define WORKER_NEGATIVE_CACHE_TURNS WORKER_ACCESS_RETRY_TURNS
 struct WorkerNegativeRoute { struct RouteSearchKey key; GameTurn turn; TbBool valid; };
 static struct WorkerNegativeRoute worker_negative_cache[WORKER_NEGATIVE_CACHE_SIZE];
 
@@ -122,6 +122,7 @@ static struct WorkerNegativeRoute worker_negative_cache[WORKER_NEGATIVE_CACHE_SI
 #define ROUTE_CACHE_TIMING_SAMPLE 64u
 static void clear_grid_route_cache(void);
 static struct RouteCacheStats {
+    uint64_t access_queries, access_rejects, access_builds, access_cells, access_openings, access_closures;
     uint64_t grid_requests, grid_hits, grid_searches, grid_accepts, grid_exhausted, grid_negative_hits;
     uint64_t hits, misses, bypasses, stores, evictions, stale_reuses;
     uint64_t door_rejects, failures, long_routes, revisions;
@@ -133,6 +134,186 @@ static struct RouteCacheStats {
     uint64_t trajectory_added_points, trajectory_budget_exhausted, trajectory_wall_segments;
     uint64_t trajectory_timed_routes, trajectory_counter_ticks, trajectory_wallhug_starts;
 } route_cache_stats;
+// 1.30: shared conservative connectivity for physical worker transport.
+// A component includes every potentially usable cell. Ignore radius, step
+// height, occupancy, and diagonal corner clearance here: equality is NOT
+// proof of a route; inequality is a cheap proof that a route cannot exist.
+// Only the existing exact route planner may approve a transport assignment.
+#define WORKER_ACCESS_CELLS ((uint32_t)MAX_SUBTILES_X * MAX_SUBTILES_Y)
+#define WORKER_ACCESS_REBUILD_TURNS WORKER_ACCESS_RETRY_TURNS
+struct WorkerAccessMap {
+    uint32_t parent[WORKER_ACCESS_CELLS]; // 0 blocked; other values are 1-based cells
+    uint32_t allies;
+    int32_t width, height;
+    GameTurn rebuilt;
+    TbBool valid, closed;
+};
+// Separate by keeper and current ability to cross unsafe terrain. Openings
+// are merged immediately. A closure cannot split a union-find set cheaply;
+// retain the optimistic superset until a coalesced rebuild (never a false
+// negative). No saved structures, no per-worker flood fill, no timer expiry
+// for a proof on an unchanged map.
+static struct WorkerAccessMap worker_access_maps[PLAYERS_COUNT][2];
+static uint32_t worker_access_epoch;
+uint32_t ariadne_worker_access_epoch(void) { return worker_access_epoch; }
+
+static void worker_access_reset(void)
+{
+    ++worker_access_epoch;
+    for (unsigned p = 0; p < PLAYERS_COUNT; ++p)
+        for (unsigned unsafe = 0; unsafe < 2; ++unsafe)
+            worker_access_maps[p][unsafe].valid = false;
+}
+
+static uint32_t worker_access_root(uint32_t *parent, uint32_t id)
+{
+    if (!id || !parent[id-1]) return 0;
+    while (parent[id-1] != id) {
+        parent[id-1] = parent[parent[id-1]-1];
+        id = parent[id-1];
+    }
+    return id;
+}
+
+static void worker_access_union(uint32_t *parent, uint32_t a, uint32_t b)
+{
+    a = worker_access_root(parent, a);
+    b = worker_access_root(parent, b);
+    if (a && b && a != b) {
+        if (a < b) parent[b-1] = a;
+        else parent[a-1] = b;
+    }
+}
+
+// Unknown door data is treated optimistically; the physical route planner
+// retains its own live-door checks. Hidden enemy doors are never assumed
+// passable just because their legacy navigation ownership bits allow attack.
+static uint32_t worker_access_door_mask(NavColour colour, long x, long y)
+{
+    if (colour == NAV_COL_UNSET || !(colour & NAVMAP_PHYSICAL_DOOR)) return UINT32_MAX;
+    const struct Thing *door = get_door_for_position(x, y);
+    if (thing_is_invalid(door)) return UINT32_MAX;
+    if (door->door.is_locked) return 0;
+    if (door->owner < 0 || door->owner >= PLAYERS_COUNT) return UINT32_MAX;
+    return 1u << door->owner;
+}
+
+static TbBool worker_access_open(NavColour colour, uint32_t door_mask, uint32_t allies, TbBool unsafe)
+{
+    if (colour == NAV_COL_UNSET) return true;
+    if (colour & NAVMAP_PHYSICAL_DOOR) return (door_mask & allies) != 0;
+    if ((colour & NAVMAP_FLOORHEIGHT_MASK) == NAVMAP_FLOORHEIGHT_MAX) return false;
+    return unsafe || !(colour & NAVMAP_UNSAFE_SURFACE);
+}
+
+static void worker_access_build(struct WorkerAccessMap *m, uint32_t allies, TbBool unsafe)
+{
+    const int32_t w = game.navigation_map_size_x, h = game.navigation_map_size_y;
+    m->width = w; m->height = h; m->allies = allies;
+    memset(m->parent, 0, (size_t)w*h*sizeof(m->parent[0]));
+    for (int32_t y = 0; y < h; ++y) {
+        for (int32_t x = 0; x < w; ++x) {
+            NavColour colour = get_navigation_map(x, y);
+            if (!worker_access_open(colour, worker_access_door_mask(colour,x,y), allies,unsafe)) continue;
+            uint32_t id = (uint32_t)y*w+x+1;
+            m->parent[id-1] = id;
+            // Four already visited neighbours implement undirected 8-connectivity.
+            if (x > 0) worker_access_union(m->parent,id,id-1);
+            if (y > 0) {
+                worker_access_union(m->parent,id,id-w);
+                if (x > 0) worker_access_union(m->parent,id,id-w-1);
+                if (x+1 < w) worker_access_union(m->parent,id,id-w+1);
+            }
+        }
+    }
+    m->rebuilt = get_gameturn(); m->closed = false; m->valid = true;
+    route_cache_stats.access_builds++;
+    route_cache_stats.access_cells += (uint64_t)w*h;
+}
+
+// Invoked by the existing navigation-map mutation hook, not by a periodic
+// scan. A sequence of door locks/digging operations can only trigger one full
+// rebuild per profile per 30 turns. Additions need no rebuild at all.
+static void worker_access_update_cell(long x, long y, NavColour colour)
+{
+    if (x < 0 || y < 0) return;
+    uint32_t door_mask = worker_access_door_mask(colour,x,y);
+    for (unsigned p=0; p<PLAYERS_COUNT; ++p) for (unsigned unsafe=0; unsafe<2; ++unsafe) {
+        struct WorkerAccessMap *m = &worker_access_maps[p][unsafe];
+        if (!m->valid || x >= m->width || y >= m->height) continue;
+        uint32_t id = (uint32_t)y*m->width+x+1;
+        TbBool open = worker_access_open(colour,door_mask,m->allies,unsafe);
+        if (!open) {
+            if (m->parent[id-1] && !m->closed) {
+                m->closed = true;
+                route_cache_stats.access_closures++;
+            }
+            continue;
+        }
+        if (m->parent[id-1]) continue;
+        m->parent[id-1] = id;
+        for (long dy=-1; dy<=1; ++dy) for (long dx=-1; dx<=1; ++dx) {
+            if ((!dx && !dy) || x+dx < 0 || y+dy < 0 || x+dx >= m->width || y+dy >= m->height) continue;
+            uint32_t other = (uint32_t)(y+dy)*m->width+x+dx+1;
+            worker_access_union(m->parent,id,other);
+        }
+        route_cache_stats.access_openings++;
+    }
+}
+
+static uint32_t worker_access_cell_id(int32_t w, int32_t h, const struct Coord3d *p)
+{
+    int32_t x = p->x.stl.num, y = p->y.stl.num;
+    if (x < 0 || y < 0 || x >= w || y >= h) return 0;
+    return (uint32_t)y*w+x+1;
+}
+
+struct WorkerAccessQuery ariadne_worker_access_query(const struct Thing *thing, const struct Coord3d *src)
+{
+    struct WorkerAccessQuery q = {0};
+    if (!nav_map_initialised || !thing_is_creature_digger(thing) ||
+        thing->owner < 0 || thing->owner >= PLAYERS_COUNT) return q;
+    const int32_t w = game.navigation_map_size_x, h = game.navigation_map_size_y;
+    if (w <= 0 || h <= 0 || w > MAX_SUBTILES_X || h > MAX_SUBTILES_Y) return q;
+    uint32_t id = worker_access_cell_id(w,h,src);
+    if (!id) return q;
+    // The engine permits a non-flying creature to leave or traverse the
+    // unsafe area it already stands in. Use the relaxed map in that case.
+    TbBool unsafe = creature_can_travel_over_lava(thing) ||
+        (get_navigation_map(src->x.stl.num,src->y.stl.num) & NAVMAP_UNSAFE_SURFACE) != 0;
+    uint32_t allies = 0;
+    for (PlayerNumber p=0; p<PLAYERS_COUNT; ++p)
+        if (players_are_mutual_allies(p,thing->owner)) allies |= 1u << p;
+    struct WorkerAccessMap *m = &worker_access_maps[thing->owner][unsafe != 0];
+    GameTurn now = get_gameturn();
+    if (!m->valid || m->width != w || m->height != h || m->allies != allies || now < m->rebuilt ||
+        (m->closed && now-m->rebuilt >= WORKER_ACCESS_REBUILD_TURNS))
+        worker_access_build(m,allies,unsafe);
+    // Endpoints in a solid/unknown cell are not a proof of disconnection;
+    // defer those exceptional positions to the real navigation engine.
+    if (!m->parent[id-1]) return q;
+    q.parent=m->parent; q.source=id; q.width=w; q.height=h;
+    return q;
+}
+
+TbBool ariadne_worker_access_disconnected(const struct WorkerAccessQuery *q, const struct Coord3d *dst)
+{
+    if (q->parent == NULL) return false;
+    route_cache_stats.access_queries++;
+    uint32_t id=worker_access_cell_id(q->width,q->height,dst);
+    if (!id || !q->parent[id-1]) return false;
+    if (worker_access_root(q->parent,q->source) == worker_access_root(q->parent,id)) return false;
+    route_cache_stats.access_rejects++;
+    return true;
+}
+
+TbBool ariadne_worker_route_disconnected(const struct Thing *thing, const struct Coord3d *src, const struct Coord3d *dst)
+{
+    if (src->x.stl.num == dst->x.stl.num && src->y.stl.num == dst->y.stl.num) return false;
+    struct WorkerAccessQuery q = ariadne_worker_access_query(thing,src);
+    return ariadne_worker_access_disconnected(&q,dst);
+}
+
 static GameTurn route_cache_report_turn;
 static TbBool route_cache_report_started;
 
@@ -172,6 +353,12 @@ static void route_cache_report_if_due(void)
         route_cache_stats.quality_budget_exhausted, route_cache_stats.trajectory_shortcuts, route_cache_stats.trajectory_shortcut_checks);
     LbJustLog("NavigationGrid: requests=%" PRIu64 " hits=%" PRIu64 " searches=%" PRIu64 " accepts=%" PRIu64 " exhausted=%" PRIu64 " negative_hits=%" PRIu64 "\n",
         route_cache_stats.grid_requests, route_cache_stats.grid_hits, route_cache_stats.grid_searches, route_cache_stats.grid_accepts, route_cache_stats.grid_exhausted, route_cache_stats.grid_negative_hits);
+    LbJustLog("WorkerAccessibility: turns=%" PRIu32 "..%" PRIu32 " queries=%" PRIu64
+        " disconnected=%" PRIu64 " builds=%" PRIu64 " cells=%" PRIu64
+        " openings=%" PRIu64 " closures=%" PRIu64 "\n",
+        route_cache_report_turn, now, route_cache_stats.access_queries, route_cache_stats.access_rejects,
+        route_cache_stats.access_builds, route_cache_stats.access_cells, route_cache_stats.access_openings,
+        route_cache_stats.access_closures);
     double trajectory_ms = frequency ? (double)route_cache_stats.trajectory_counter_ticks * 1000.0 / frequency : 0.0;
     LbJustLog("NavigationTrajectory: turns=%" PRIu32 "..%" PRIu32 " routes=%" PRIu64
         " cell_checks=%" PRIu64 " fixed_segments=%" PRIu64 " added_points=%" PRIu64
@@ -428,6 +615,7 @@ void triangulate_map(NavColour *imap)
 
 void init_navigation_map(void)
 {
+    worker_access_reset();
     MapSubtlCoord stl_x;
     MapSubtlCoord stl_y;
     memset(game.navigation_map, 0, sizeof(NavColour)*game.navigation_map_size_x*game.navigation_map_size_y);
@@ -543,7 +731,9 @@ long update_navigation_triangulation(long start_x, long start_y, long end_x, lon
     {
         for (x = sx; x <= ex; x++)
         {
-            set_navigation_map(x, y, get_navigation_colour(x, y));
+            NavColour colour = get_navigation_colour(x,y);
+            set_navigation_map(x,y,colour);
+            worker_access_update_cell(x,y,colour);
         }
     }
     triangulate_area(IanMap, sx, sy, ex, ey);
@@ -2824,7 +3014,7 @@ static void trajectory_grid_alternative(const struct Thing *thing,struct Path *p
         // Negative entries only skip optional improvement for a few ticks.
         // Never cache a failure of ordinary navigation or block movement.
         if(e->count<0){
-            if(get_gameturn()-e->turn<GRID_NEGATIVE_TURNS){route_cache_stats.grid_negative_hits++;return;}
+            if(get_gameturn()-e->turn<(thing_is_creature_digger(thing) ? WORKER_NEGATIVE_CACHE_TURNS : GRID_NEGATIVE_TURNS)){route_cache_stats.grid_negative_hits++;return;}
         }else{
             int budget=GRID_SWEEP_BUDGET;
             // Live validation even if a door/alliance changed without a revision.
@@ -3717,6 +3907,8 @@ static long measured_route_length(const struct Path *path, const struct Coord3d 
 long ariadne_creature_route_length_f(const struct Thing *thing, const struct Coord3d *srcpos,
     const struct Coord3d *dstpos, AriadneRouteFlags flags, const char *func_name)
 {
+    if ((flags & AridRtF_Physical) && thing_is_creature_digger(thing) &&
+        ariadne_worker_route_disconnected(thing,srcpos,dstpos)) return -1;
     struct Path path;
     memset(&path, 0, sizeof(path));
     const long previous_owner = owner_player_navigating;

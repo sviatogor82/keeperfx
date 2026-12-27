@@ -2048,7 +2048,7 @@ static long room_route_axis_bound(long coordinate, long first, long last)
 // find the geometrically nearest valid representative using cheap bounds;
 // geometry is used only to select a point, never to score a room's route.
 static TbBool room_route_find_representative(const struct Thing *thing, const struct Room *room,
-    const struct Coord3d *src, unsigned char room_area, long max_distance, long radius, TbBool first_valid, unsigned char point_kind, struct Coord3d *out)
+    const struct Coord3d *src, unsigned char room_area, long max_distance, long radius, TbBool first_valid, unsigned char point_kind, const struct WorkerAccessQuery *access, struct Coord3d *out)
 {
     long best_direct = LONG_MAX;
     TbBool found = false;
@@ -2073,7 +2073,8 @@ static TbBool room_route_find_representative(const struct Thing *thing, const st
             long bound = max(ax, ay);
             if (bound >= max_distance || bound >= best_direct) continue;
             long direct = max(bound, LbDiagonalLength(ax, ay));
-            if (direct >= best_direct || !room_route_point_valid(thing, &p, radius, room, point_kind)) continue;
+            if (direct >= best_direct || (access->parent && ariadne_worker_access_disconnected(access,&p)) ||
+                !room_route_point_valid(thing, &p, radius, room, point_kind)) continue;
             *out = p;
             found = true;
             if (first_valid || direct == 0) return true;
@@ -2090,7 +2091,7 @@ static TbBool room_route_find_representative(const struct Thing *thing, const st
 // point that already failed. No arbitrary cap that would hide a reachable room.
 static long room_route_find_alternative(const struct Thing *thing, const struct Room *room,
     const struct Coord3d *src, unsigned char nav_flags, unsigned char room_area, long max_distance, long radius,
-    const struct Coord3d *failed, unsigned char point_kind, struct Coord3d *pos)
+    const struct Coord3d *failed, unsigned char point_kind, const struct WorkerAccessQuery *access, struct Coord3d *pos)
 {
     long count = 0;
     unsigned long slab = room->slabs_list, visited = 0;
@@ -2108,7 +2109,8 @@ static long room_route_find_alternative(const struct Thing *thing, const struct 
             if (p.x.val == failed->x.val && p.y.val == failed->y.val) continue;
             long ax = labs((long)p.x.val - src->x.val), ay = labs((long)p.y.val - src->y.val);
             long bound = max(ax, ay);
-            if (bound >= max_distance || !room_route_point_valid(thing, &p, radius, room, point_kind)) continue;
+            if (bound >= max_distance || (access->parent && ariadne_worker_access_disconnected(access,&p)) ||
+                !room_route_point_valid(thing, &p, radius, room, point_kind)) continue;
             long tri = ariadne_position_triangle(&p);
             if (tri < 0 || tri >= TRIANLGLES_COUNT) continue;
             long direct = max(bound, LbDiagonalLength(ax, ay));
@@ -2151,8 +2153,10 @@ static long room_route_query(const struct Thing *thing, const struct Room *room,
     }
     if (nav_flags == NavRtF_Default && room->owner == thing->owner) nav_flags = NavRtF_Physical;
     long radius = subtile_coord(thing_nav_block_sizexy(thing), 0) / 2;
+    struct WorkerAccessQuery access = {0};
+    if (nav_flags & NavRtF_Physical) access = ariadne_worker_access_query(thing,src);
     struct Coord3d candidate;
-    if (!room_route_find_representative(thing, room, src, room_area, max_distance, radius, first_valid, point_kind, &candidate))
+    if (!room_route_find_representative(thing, room, src, room_area, max_distance, radius, first_valid, point_kind, &access, &candidate))
         return -1;
     long length = creature_route_length(thing, src, &candidate, nav_flags);
     if (length >= 0)
@@ -2161,7 +2165,7 @@ static long room_route_query(const struct Thing *thing, const struct Room *room,
         if (pos != NULL) *pos = candidate;
         return length;
     }
-    return room_route_find_alternative(thing, room, src, nav_flags, room_area, max_distance, radius, &candidate, point_kind, pos);
+    return room_route_find_alternative(thing, room, src, nav_flags, room_area, max_distance, radius, &candidate, point_kind, &access, pos);
 }
 
 long find_reachable_room_position(const struct Thing *thing, const struct Room *room,
@@ -2191,6 +2195,7 @@ long find_random_worker_delivery_position(const struct Thing *thing, const struc
         slab = get_next_slab_number_in_room(slab);
     if (slab == 0) { ERRORLOG("Invalid slab list for worker delivery"); return -1; }
     long radius = subtile_coord(thing_nav_block_sizexy(thing), 0) / 2;
+    struct WorkerAccessQuery access = ariadne_worker_access_query(thing,src);
     unsigned int route_probes = 0;
     for (unsigned long visited = 0; visited < room->slabs_count; visited++)
     {
@@ -2202,7 +2207,7 @@ long find_random_worker_delivery_position(const struct Thing *thing, const struc
             struct Coord3d p;
             p.x.val = subtile_coord_center(slab_subtile(sx, sub % 3));
             p.y.val = subtile_coord_center(slab_subtile(sy, sub / 3));
-            if (!room_route_point_valid(thing, &p, radius, room, point_kind)) continue;
+            if (ariadne_worker_access_disconnected(&access,&p) || !room_route_point_valid(thing, &p, radius, room, point_kind)) continue;
             long length = creature_route_length(thing, src, &p, NavRtF_Physical);
             if (length >= 0) { *pos = p; return length; }
             if (++route_probes >= 8) return -1;

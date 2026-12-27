@@ -264,7 +264,8 @@ TbBool imp_will_soon_be_working_at_excluding(const struct Thing *creatng, MapSub
 // assignments are inserted immediately, and old claims are validated on read.
 #define WORKER_GOLD_SLOTS 4096u
 #define WORKER_RETRY_SLOTS 4096u
-#define WORKER_RETRY_TURNS 8u
+#define WORKER_RETRY_TURNS WORKER_ACCESS_RETRY_TURNS
+#define WORKER_RETRY_WAYS 4u
 struct WorkerGoldClaim { uint32_t key; int64_t capacity; };
 struct WorkerClaims {
     GameTurn turn;
@@ -572,7 +573,7 @@ long worker_delivery_length(const struct Thing *worker, const struct Coord3d *fr
 
 struct WorkerRetry {
     GameTurn turn;
-    uint32_t revision;
+    uint32_t epoch;
     ThingIndex target, trap;
     int32_t creation, trap_creation;
     SubtlCodedCoords tile;
@@ -580,22 +581,46 @@ struct WorkerRetry {
     SpDiggerTaskType task;
     TbBool valid;
 };
-static struct WorkerRetry worker_retries[WORKER_RETRY_SLOTS];
+static struct WorkerRetry worker_retries[WORKER_RETRY_SLOTS][WORKER_RETRY_WAYS];
 
-static struct WorkerRetry *worker_retry_slot(PlayerNumber owner, const struct Thing *target, const struct Thing *trap, SpDiggerTaskType task)
+static TbBool worker_retry_live(const struct WorkerRetry *retry, GameTurn now)
 {
-    uint32_t key = ((uint32_t)target->index * 2654435761u) ^ ((uint32_t)owner * 16777619u) ^ ((uint32_t)task * 65537u);
-    if (!thing_is_invalid(trap)) key ^= (uint32_t)trap->index * 2246822519u;
-    return &worker_retries[key & (WORKER_RETRY_SLOTS-1)];
+    return retry->valid && retry->epoch == ariadne_worker_access_epoch() &&
+        now >= retry->turn && now-retry->turn < WORKER_RETRY_TURNS;
 }
 static TbBool worker_retry_matches(const struct WorkerRetry *retry, PlayerNumber owner, const struct Thing *target,
     const struct Thing *trap, SpDiggerTaskType task)
 {
     GameTurn now = get_gameturn();
-    return retry->valid && retry->owner == owner && retry->task == task && retry->target == target->index &&
+    return worker_retry_live(retry,now) && retry->owner == owner && retry->task == task && retry->target == target->index &&
         retry->creation == target->creation_turn && retry->tile == get_subtile_number(target->mappos.x.stl.num,target->mappos.y.stl.num) &&
-        retry->trap == (thing_is_invalid(trap) ? 0 : trap->index) && retry->trap_creation == (thing_is_invalid(trap) ? 0 : trap->creation_turn) &&
-        retry->revision == ariadne_route_query_revision() && now >= retry->turn && now-retry->turn < WORKER_RETRY_TURNS;
+        retry->trap == (thing_is_invalid(trap) ? 0 : trap->index) && retry->trap_creation == (thing_is_invalid(trap) ? 0 : trap->creation_turn);
+}
+
+static struct WorkerRetry *worker_retry_slot(PlayerNumber owner, const struct Thing *target, const struct Thing *trap, SpDiggerTaskType task)
+{
+    uint32_t key = ((uint32_t)target->index * 2654435761u) ^ ((uint32_t)owner * 16777619u) ^ ((uint32_t)task * 65537u);
+    if (!thing_is_invalid(trap)) key ^= (uint32_t)trap->index * 2246822519u;
+    struct WorkerRetry *set = worker_retries[key & (WORKER_RETRY_SLOTS-1)];
+    struct WorkerRetry *free_slot = NULL, *oldest = &set[0];
+    GameTurn now = get_gameturn();
+    for (unsigned i=0; i<WORKER_RETRY_WAYS; ++i) {
+        struct WorkerRetry *r = &set[i];
+        if (worker_retry_matches(r,owner,target,trap,task)) return r;
+        if (!worker_retry_live(r,now)) { if (!free_slot) free_slot=r; }
+        else if (r->turn < oldest->turn) oldest=r;
+    }
+    return free_slot ? free_slot : oldest;
+}
+
+static void worker_retry_note(struct WorkerRetry *retry, PlayerNumber owner, const struct Thing *target,
+    const struct Thing *trap, SpDiggerTaskType task)
+{
+    // Retry a temporary dispatch failure at most every 30 turns. Unrelated
+    // map revisions do not cancel the cooldown; a new map/load does.
+    *retry = (struct WorkerRetry){get_gameturn(), ariadne_worker_access_epoch(),target->index,
+        thing_is_invalid(trap)?0:trap->index,target->creation_turn,thing_is_invalid(trap)?0:trap->creation_turn,
+        get_subtile_number(target->mappos.x.stl.num,target->mappos.y.stl.num),owner,task,true};
 }
 
 struct WorkerCandidate { struct Thing *thing; long bound; };
@@ -660,7 +685,10 @@ long worker_assign_transport(struct Thing *requester, struct Thing *target, stru
         {
             update_cannot_find_room_of_role_wth_spare_capacity_event(owner, requester, role);
             // Manual collection of loose gold into the worker's pocket is legal.
-            if (task != DigTsk_PicksUpGoldPile || choose_best) return 0;
+            if (task != DigTsk_PicksUpGoldPile || choose_best) {
+                if (choose_best) worker_retry_note(retry,owner,target,trap,task);
+                return 0;
+            }
         }
     }
     struct WorkerCandidate candidates[CREATURES_COUNT];
@@ -681,14 +709,20 @@ long worker_assign_transport(struct Thing *requester, struct Thing *target, stru
             candidates[count++] = (struct WorkerCandidate){worker,0};
         }
     }
+    // Reject disconnected candidates before ranking, delivery-room scans,
+    // and both expensive legs of a route search. A new worker entering a
+    // different component is not excluded by an earlier worker's failure.
+    struct Coord3d target_center = target->mappos;
+    target_center.x.val = subtile_coord_center(target_center.x.stl.num);
+    target_center.y.val = subtile_coord_center(target_center.y.stl.num);
+    unsigned int eligible_count = 0;
     for (unsigned int i=0; i<count; i++)
     {
         struct Thing *worker = candidates[i].thing;
-        struct Coord3d p = target->mappos;
-        p.x.val = subtile_coord_center(p.x.stl.num);
-        p.y.val = subtile_coord_center(p.y.stl.num);
-        candidates[i].bound = get_chessboard_distance(&worker->mappos,&p);
+        if (ariadne_worker_route_disconnected(worker,&worker->mappos,&target_center)) continue;
+        candidates[eligible_count++] = (struct WorkerCandidate){worker,get_chessboard_distance(&worker->mappos,&target_center)};
     }
+    count = eligible_count;
     if (count > 1) qsort(candidates,count,sizeof(candidates[0]),worker_candidate_compare);
     struct WorkerDeliveryMemo memo[32]; unsigned int memo_count=0;
     struct Thing *best_worker = NULL;
@@ -721,16 +755,11 @@ long worker_assign_transport(struct Thing *requester, struct Thing *target, stru
                 ctrl->pickup_object_id = target->index;
             if (task == DigTsk_PicksUpCrateToArm) ctrl->arming_thing_id = trap->index;
             if (claims != NULL) worker_claim_insert(claims,best_worker,ctrl);
-            retry->valid = false;
+            if (worker_retry_matches(retry,owner,target,trap,task)) retry->valid = false;
             return best_worker == requester ? 1 : 2;
         }
     }
-    if (choose_best)
-    {
-        *retry = (struct WorkerRetry){get_gameturn(), ariadne_route_query_revision(),target->index,
-            thing_is_invalid(trap)?0:trap->index,target->creation_turn,thing_is_invalid(trap)?0:trap->creation_turn,
-            get_subtile_number(target->mappos.x.stl.num,target->mappos.y.stl.num),owner,task,true};
-    }
+    if (choose_best) worker_retry_note(retry,owner,target,trap,task);
     return 0;
 }
 
