@@ -120,7 +120,9 @@ static struct WorkerNegativeRoute worker_negative_cache[WORKER_NEGATIVE_CACHE_SI
 // hits or bypasses; never use wall-clock time in a gameplay decision.
 #define ROUTE_CACHE_REPORT_TURNS 1200u
 #define ROUTE_CACHE_TIMING_SAMPLE 64u
+static void clear_grid_route_cache(void);
 static struct RouteCacheStats {
+    uint64_t grid_requests, grid_hits, grid_searches, grid_accepts, grid_exhausted, grid_negative_hits;
     uint64_t hits, misses, bypasses, stores, evictions, stale_reuses;
     uint64_t door_rejects, failures, long_routes, revisions;
     uint64_t timed_searches, search_counter_ticks, worker_negative_hits;
@@ -168,6 +170,8 @@ static void route_cache_report_if_due(void)
         route_cache_stats.long_evictions, route_cache_stats.long_block_reuses, route_cache_stats.quality_requests,
         route_cache_stats.quality_hits, route_cache_stats.quality_searches, route_cache_stats.quality_accepts,
         route_cache_stats.quality_budget_exhausted, route_cache_stats.trajectory_shortcuts, route_cache_stats.trajectory_shortcut_checks);
+    LbJustLog("NavigationGrid: requests=%" PRIu64 " hits=%" PRIu64 " searches=%" PRIu64 " accepts=%" PRIu64 " exhausted=%" PRIu64 " negative_hits=%" PRIu64 "\n",
+        route_cache_stats.grid_requests, route_cache_stats.grid_hits, route_cache_stats.grid_searches, route_cache_stats.grid_accepts, route_cache_stats.grid_exhausted, route_cache_stats.grid_negative_hits);
     double trajectory_ms = frequency ? (double)route_cache_stats.trajectory_counter_ticks * 1000.0 / frequency : 0.0;
     LbJustLog("NavigationTrajectory: turns=%" PRIu32 "..%" PRIu32 " routes=%" PRIu64
         " cell_checks=%" PRIu64 " fixed_segments=%" PRIu64 " added_points=%" PRIu64
@@ -183,6 +187,7 @@ static void route_cache_report_if_due(void)
 
 static void clear_route_search_cache(void)
 {
+    clear_grid_route_cache();
     memset(route_search_cache, 0, sizeof(route_search_cache));
     memset(route_search_next, 0, sizeof(route_search_next));
     memset(worker_negative_cache, 0, sizeof(worker_negative_cache));
@@ -2516,9 +2521,9 @@ static enum TrajectoryClearance trajectory_cell(const struct Thing *thing, long 
     }
     unsigned h = colour & NAVMAP_FLOORHEIGHT_MASK;
     if (h == NAVMAP_FLOORHEIGHT_MAX) return Trajectory_Wall;
-    // Refine level ground only. Leave water/steps/other special terrain to
-    // the existing route and movement implementation.
-    if (h != floor) return Trajectory_Unsupported;
+    // Allow ordinary floor heights 0 and 1 (one permitted step).
+    // Check ceiling clearance at the higher plane for every swept cell.
+    if (h > floor || floor != 1) return Trajectory_Unsupported;
     // Only candidates pay for an additional real floor/ceiling check.
     // An allied unlocked door is deliberately allowed to open on approach.
     if (verify_physical && !(colour & NAVMAP_PHYSICAL_DOOR) &&
@@ -2640,6 +2645,209 @@ static int trajectory_detour(const struct Thing *thing, struct PathWayPoint a,
     return count;
 }
 
+// RC3: independent centre-grid search. The triangle route remains the fallback.
+// This searches for a NEW corridor, not just shortcuts inside the old corridor.
+// Only ordinary 0/1 floor cells and doors that will open are eligible.
+#define GRID_STRIDE 512
+#define GRID_NODES (GRID_STRIDE*GRID_STRIDE)
+#define GRID_EXPANSIONS 4096
+#define GRID_MARGIN 12
+#define GRID_SWEEP_BUDGET 24000
+#define GRID_CACHE_SIZE 8192u
+#define GRID_NEGATIVE_TURNS 8u
+#define GRID_MIN_GAIN (COORD_PER_STL/2)
+struct GridNode { uint32_t stamp, g, f; int parent, pos; unsigned char pass; };
+static struct GridNode grid_nodes[GRID_NODES];
+static int grid_heap[GRID_NODES+1], grid_heap_n;
+static uint32_t grid_stamp;
+struct GridRouteEntry {
+    uint32_t revision;
+    GameTurn turn;
+    struct PathWayPoint start, end;
+    int radius, height, owner, count;
+    struct PathWayPoint wp[ARID_WAYPOINTS_COUNT];
+};
+static struct GridRouteEntry grid_route_cache[GRID_CACHE_SIZE];
+static unsigned grid_hash(struct PathWayPoint a, struct PathWayPoint b, int radius, int height, int owner)
+{
+    uint32_t h=2166136261u;
+    const uint32_t keys[]={a.x,a.y,b.x,b.y,radius,height,owner,route_query_revision};
+    for (unsigned i=0;i<sizeof(keys)/sizeof(keys[0]);++i) h=(h^keys[i])*16777619u;
+    return (h^(h>>16))&(GRID_CACHE_SIZE-1);
+}
+static struct PathWayPoint grid_center(int p)
+{
+    struct PathWayPoint pt={(p%GRID_STRIDE)*COORD_PER_STL+TRAJECTORY_CENTER,
+                            (p/GRID_STRIDE)*COORD_PER_STL+TRAJECTORY_CENTER};
+    return pt;
+}
+static int grid_heuristic(int p,int q)
+{
+    int dx=abs(p%GRID_STRIDE-q%GRID_STRIDE),dy=abs(p/GRID_STRIDE-q/GRID_STRIDE);
+    return 1000*max(dx,dy)+414*min(dx,dy);
+}
+static struct GridNode *grid_node(int p)
+{
+    struct GridNode *n=&grid_nodes[p];
+    if (n->stamp!=grid_stamp) {
+        n->stamp=grid_stamp;n->g=UINT32_MAX;n->f=UINT32_MAX;n->parent=-1;n->pos=0;n->pass=0;
+    }
+    return n;
+}
+static TbBool grid_pass(const struct Thing *thing,int p)
+{
+    struct GridNode *n=grid_node(p);
+    if (!n->pass) n->pass=trajectory_cell(thing,p%GRID_STRIDE,p/GRID_STRIDE,1,true)==Trajectory_Clear?1:2;
+    return n->pass==1;
+}
+static TbBool grid_less(int p,int q)
+{
+    const struct GridNode *a=&grid_nodes[p],*b=&grid_nodes[q];
+    if(a->f!=b->f)return a->f<b->f;
+    if(a->g!=b->g)return a->g>b->g;
+    return p<q;
+}
+static void grid_push(int p)
+{
+    int i=grid_nodes[p].pos;
+    if(i<=0)i=++grid_heap_n;
+    while(i>1&&grid_less(p,grid_heap[i/2])){
+        grid_heap[i]=grid_heap[i/2];grid_nodes[grid_heap[i]].pos=i;i/=2;
+    }
+    grid_heap[i]=p;grid_nodes[p].pos=i;
+}
+static int grid_pop(void)
+{
+    int p=grid_heap[1],v=grid_heap[grid_heap_n--],i=1;
+    grid_nodes[p].pos=-1;
+    if(!grid_heap_n)return p;
+    while(i*2<=grid_heap_n){
+        int j=i*2;if(j<grid_heap_n&&grid_less(grid_heap[j+1],grid_heap[j]))++j;
+        if(!grid_less(grid_heap[j],v))break;
+        grid_heap[i]=grid_heap[j];grid_nodes[grid_heap[i]].pos=i;i=j;
+    }
+    grid_heap[i]=v;grid_nodes[v].pos=i;return p;
+}
+static long grid_length(struct PathWayPoint a,const struct PathWayPoint *p,int n)
+{
+    long length=0;
+    for(int i=0;i<n;++i){length+=route_distance(a.x-p[i].x,a.y-p[i].y);a=p[i];}
+    return length;
+}
+static TbBool grid_validate(const struct Thing *thing,struct PathWayPoint a,
+    const struct PathWayPoint *wp,int n,long radius,int *budget)
+{
+    for(int i=0;i<n;++i){
+        if(trajectory_segment(thing,a,wp[i],radius,1,budget,NULL)!=Trajectory_Clear)return false;
+        a=wp[i];
+    }
+    return true;
+}
+static int grid_find(const struct Thing *thing,struct PathWayPoint a,struct PathWayPoint z,
+    long radius,struct PathWayPoint out[ARID_WAYPOINTS_COUNT])
+{
+    int width=game.navigation_map_size_x,height=game.navigation_map_size_y;
+    if(width<=0||height<=0||width>GRID_STRIDE||height>GRID_STRIDE||a.x<0||a.y<0||z.x<0||z.y<0)return 0;
+    int sx=a.x/COORD_PER_STL,sy=a.y/COORD_PER_STL,tx=z.x/COORD_PER_STL,ty=z.y/COORD_PER_STL;
+    if(sx>=width||tx>=width||sy>=height||ty>=height)return 0;
+    int xmin=max(0,min(sx,tx)-GRID_MARGIN),xmax=min(width-1,max(sx,tx)+GRID_MARGIN);
+    int ymin=max(0,min(sy,ty)-GRID_MARGIN),ymax=min(height-1,max(sy,ty)+GRID_MARGIN);
+    int s=sy*GRID_STRIDE+sx,t=ty*GRID_STRIDE+tx;
+    if(++grid_stamp==0){memset(grid_nodes,0,sizeof(grid_nodes));grid_stamp=1;}
+    grid_heap_n=0;
+    int budget=GRID_SWEEP_BUDGET;
+    if(!grid_pass(thing,s)||!grid_pass(thing,t)||
+       trajectory_segment(thing,a,grid_center(s),radius,1,&budget,NULL)!=Trajectory_Clear||
+       trajectory_segment(thing,grid_center(t),z,radius,1,&budget,NULL)!=Trajectory_Clear)return 0;
+    grid_nodes[s].g=0;grid_nodes[s].f=grid_heuristic(s,t);grid_push(s);
+    int expanded=0;TbBool found=false;
+    while(grid_heap_n){
+        int p=grid_pop();if(p==t){found=true;break;}
+        if(expanded++>=GRID_EXPANSIONS){route_cache_stats.grid_exhausted++;return 0;}
+        int x=p%GRID_STRIDE,y=p/GRID_STRIDE;
+        for(int dy=-1;dy<=1;++dy)for(int dx=-1;dx<=1;++dx){
+            if((!dx&&!dy)||x+dx<xmin||x+dx>xmax||y+dy<ymin||y+dy>ymax)continue;
+            int q=p+dy*GRID_STRIDE+dx;
+            struct GridNode *n=grid_node(q);
+            uint32_t g=grid_nodes[p].g+(dx&&dy?1414:1000);
+            if(g>=n->g||!grid_pass(thing,q))continue;
+            // Radius < 128: a centre-to-centre diagonal sweeps only these four cells.
+            if(dx&&dy&&(!grid_pass(thing,p+dx)||!grid_pass(thing,p+dy*GRID_STRIDE)))continue;
+            n->g=g;n->f=g+grid_heuristic(q,t);n->parent=p;grid_push(q);
+        }
+    }
+    if(!found)return 0;
+    // Recover exact centre sequence, then string-pull using the physical sweep.
+    // No truncation: only accept if the complete route fits the saved waypoint array.
+    struct PathWayPoint rev[GRID_EXPANSIONS+2];int nr=0;
+    rev[nr++]=z;
+    for(int p=t;p!=-1;p=grid_nodes[p].parent){
+        if(nr>=GRID_EXPANSIONS+1)return 0;
+        rev[nr++]=grid_center(p);
+        if(p==s)break;
+    }
+    int count=0;struct PathWayPoint anchor=a;
+    while(nr>0){
+        int j;
+        for(j=0;j<nr&&budget>0;++j){
+            if(trajectory_same_point(anchor,rev[j]))break;
+            if(trajectory_segment(thing,anchor,rev[j],radius,1,&budget,NULL)==Trajectory_Clear)break;
+        }
+        if(j>=nr||budget<=0)return 0;
+        if(!trajectory_same_point(anchor,rev[j])){
+            if(count>=ARID_WAYPOINTS_COUNT)return 0;
+            out[count++]=rev[j];anchor=rev[j];
+        }
+        nr=j;
+    }
+    if(!count||!trajectory_same_point(out[count-1],z))return 0;
+    return count;
+}
+static void trajectory_grid_alternative(const struct Thing *thing,struct Path *path,long radius)
+{
+    if(path->waypoints_num<2||path->waypoints_num>=ARID_PATH_WAYPOINTS_COUNT)return;
+    struct PathWayPoint a=path->start,z=path->waypoints[path->waypoints_num-1];
+    if (!trajectory_same_point(z,path->finish)) return;
+    long direct=route_distance(a.x-z.x,a.y-z.y),old=0;
+    struct PathWayPoint prev=a;
+    for(long i=0;i<path->waypoints_num;++i){
+        struct PathWayPoint p=trajectory_decode(path->waypoints[i],radius,i==path->waypoints_num-1);
+        old+=route_distance(p.x-prev.x,p.y-prev.y);prev=p;
+    }
+    // Only clearly excessive paths, not small differences in geometry.
+    if(old-direct<3*COORD_PER_STL||old*4<direct*5)return;
+    route_cache_stats.grid_requests++;
+    struct GridRouteEntry *e=&grid_route_cache[grid_hash(a,z,radius,thing->clipbox_size_z,thing->owner)];
+    struct PathWayPoint out[ARID_WAYPOINTS_COUNT];int n=0;
+    if(e->count!=0&&e->revision==route_query_revision&&e->radius==radius&&e->height==thing->clipbox_size_z&&e->owner==thing->owner&&
+       trajectory_same_point(e->start,a)&&trajectory_same_point(e->end,z)){
+        // Negative entries only skip optional improvement for a few ticks.
+        // Never cache a failure of ordinary navigation or block movement.
+        if(e->count<0){
+            if(get_gameturn()-e->turn<GRID_NEGATIVE_TURNS){route_cache_stats.grid_negative_hits++;return;}
+        }else{
+            int budget=GRID_SWEEP_BUDGET;
+            // Live validation even if a door/alliance changed without a revision.
+            if(grid_validate(thing,a,e->wp,e->count,radius,&budget)){
+                n=e->count;memcpy(out,e->wp,n*sizeof(out[0]));route_cache_stats.grid_hits++;
+            }else e->count=0;
+        }
+    }
+    if(!n){
+        route_cache_stats.grid_searches++;
+        n=grid_find(thing,a,z,radius,out);
+        e->turn=get_gameturn();
+        e->revision=route_query_revision;e->start=a;e->end=z;e->radius=radius;e->height=thing->clipbox_size_z;e->owner=thing->owner;e->count=n?n:-1;
+        if(!n)return;
+        memcpy(e->wp,out,n*sizeof(out[0]));
+    }
+    if(grid_length(a,out,n)+GRID_MIN_GAIN>=old)return;
+    memcpy(path->waypoints,out,n*sizeof(out[0]));path->waypoints_num=n;
+    route_cache_stats.grid_accepts++;
+}
+
+static void clear_grid_route_cache(void) { memset(grid_route_cache,0,sizeof(grid_route_cache)); }
+
 static void trajectory_refine_execution_path(const struct Thing *thing, struct Path *path)
 {
     if (path->waypoints_num <= 0 || path->waypoints_num >= ARID_PATH_WAYPOINTS_COUNT) return;
@@ -2688,8 +2896,8 @@ static void trajectory_refine_execution_path(const struct Thing *thing, struct P
     for (long i=0; i<path->waypoints_num && i<ARID_WAYPOINTS_COUNT && budget>0; ++i) {
         struct PathWayPoint b = trajectory_decode(path->waypoints[i],radius,i==path->waypoints_num-1);
         if (a.x < 0 || a.y < 0 || b.x < 0 || b.y < 0) break;
-        // Ordinary ground (height 1) is the intended scope. No new terrain
-        // permissions or assumptions about step-up/down and flying.
+        // Ordinary ground (heights 0/1) only. No new permissions for
+        // unsafe surfaces, larger steps or flying.
         struct TrajectoryHit hit;
         enum TrajectoryClearance clearance = trajectory_segment(thing,a,b,radius,1,&budget,&hit);
         if (clearance == Trajectory_Wall) route_cache_stats.trajectory_wall_segments++;
@@ -2707,6 +2915,7 @@ static void trajectory_refine_execution_path(const struct Thing *thing, struct P
         a = b;
         if (fixes >= TRAJECTORY_MAX_FIXES) break;
     }
+    trajectory_grid_alternative(thing,path,radius);
     route_cache_stats.trajectory_cell_checks += TRAJECTORY_CELL_BUDGET-budget;
     route_cache_stats.trajectory_fixed_segments += fixes;
     route_cache_stats.trajectory_added_points += added;
