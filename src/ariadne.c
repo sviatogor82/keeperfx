@@ -194,7 +194,7 @@ static uint32_t worker_access_door_mask(NavColour colour, long x, long y)
     const struct Thing *door = get_door_for_position(x, y);
     if (thing_is_invalid(door)) return UINT32_MAX;
     if (door->door.is_locked) return 0;
-    if (door->owner < 0 || door->owner >= PLAYERS_COUNT) return UINT32_MAX;
+    if (door->owner >= PLAYERS_COUNT) return UINT32_MAX;
     return 1u << door->owner;
 }
 
@@ -272,7 +272,7 @@ struct WorkerAccessQuery ariadne_worker_access_query(const struct Thing *thing, 
 {
     struct WorkerAccessQuery q = {0};
     if (!nav_map_initialised || !thing_is_creature_digger(thing) ||
-        thing->owner < 0 || thing->owner >= PLAYERS_COUNT) return q;
+        thing->owner >= PLAYERS_COUNT) return q;
     const int32_t w = game.navigation_map_size_x, h = game.navigation_map_size_y;
     if (w <= 0 || h <= 0 || w > MAX_SUBTILES_X || h > MAX_SUBTILES_Y) return q;
     uint32_t id = worker_access_cell_id(w,h,src);
