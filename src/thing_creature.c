@@ -4241,7 +4241,13 @@ long creature_instance_has_reset(const struct Thing *thing, long inst_idx)
     long ritime;
     const struct CreatureControl* cctrl = creature_control_get_from_thing(thing);
     const struct InstanceInfo* inst_inf = creature_instance_info_get(inst_idx);
-    long delta = (long)get_gameturn() - (long)cctrl->instance_use_turn[inst_idx];
+    /* R3 pre-aged initial timestamp, only in diag10. Real casts replace it. */
+    long delta;
+    if (cctrl->instance_use_turn[inst_idx] == (uint32_t)(0u - 10000u)
+        && duel_diag10_enabled())
+        delta = (long)get_gameturn() + 10000L;
+    else
+        delta = (long)get_gameturn() - (long)cctrl->instance_use_turn[inst_idx];
     if ((thing->alloc_flags & TAlF_IsControlled) != 0)
     {
         ritime = inst_inf->fp_reset_time + cctrl->inst_total_turns - cctrl->inst_action_turns;

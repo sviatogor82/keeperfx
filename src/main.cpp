@@ -2820,7 +2820,7 @@ static void duel_batch_after_world(void)
 }
 
 /* Ten independent principals pairs. Diagnostic only: this controller observes
- * world updates; it never sets AI, RNG, HP, abilities or creature positions. */
+ * world updates; only initial readiness and facing are set, as in R3. */
 struct Diag10Principal {
     int index, model, owner;
     unsigned long creation;
@@ -2873,7 +2873,7 @@ static bool diag10_begin(void)
     }
     diag10.result = fopen(path,"wb");
     if (!diag10.result) { diag10_fail("result_open"); return false; }
-    fputs("V,1\nstart,9213,10,36000\n", diag10.result);
+    fputs("V,2\nstart,9213,10,36000\n", diag10.result);
     unsigned n = 0;
     for (int i = 1; i < THINGS_COUNT; ++i) {
         const struct Thing *t = thing_get(i);
@@ -2903,6 +2903,37 @@ static bool diag10_begin(void)
         ++n;
     }
     if (n != 20) { diag10_fail("initial_creature_count"); return false; }
+    /* Restore the already validated R3 initialization, before world tick 0.
+     * Only the 20 principals are initialized; no pre-cast or later reset. */
+    if (game.conf.crtr_conf.instances_count <= 1 || game.conf.crtr_conf.instances_count > INSTANCE_TYPES_MAX) {
+        diag10_fail("diag10_invalid_instance_count"); return false;
+    }
+    for (int ar = 0; ar < 10; ++ar) {
+        for (int owner = 0; owner < 2; ++owner) {
+            struct Thing *t = thing_get(diag10.p[ar][owner].index);
+            const struct Thing *opponent = thing_get(diag10.p[ar][1-owner].index);
+            struct CreatureControl *c = creature_control_get_from_thing(t);
+            if (c->instance_id != CrInst_NULL || c->spell_flags != 0 || c->inst_turn != 0) {
+                diag10_fail("diag10_initial_instance_or_spell"); return false;
+            }
+            t->move_angle_xy = get_angle_xy_to(&t->mappos, &opponent->mappos);
+            unsigned ready = 0;
+            fprintf(diag10.result,"ready,%d,%d",ar+1,owner);
+            for (int i = 1; i < game.conf.crtr_conf.instances_count; ++i) {
+                c->instance_use_turn[i] = (uint32_t)(0u - 10000u);
+                if (!creature_instance_is_available(t, i)) continue;
+                if (!creature_instance_has_reset(t, i)) {
+                    fputc('\n',diag10.result);
+                    diag10_fail("diag10_initial_instance_not_ready"); return false;
+                }
+                fprintf(diag10.result,",%d",i);
+                ++ready;
+            }
+            fputc('\n',diag10.result);
+            if (!ready) { diag10_fail("diag10_no_initial_instances"); return false; }
+            duel_diag10_event("INITIAL_READY", t, ar+1, ready, t->move_angle_xy, 0);
+        }
+    }
     fflush(diag10.result);
     diag10.started = true;
     return true;
