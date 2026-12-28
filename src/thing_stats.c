@@ -17,6 +17,7 @@
  */
 /******************************************************************************/
 #include "pre_inc.h"
+#include "duel_diag10.h"
 
 #include "bflib_basics.h"
 #include "bflib_math.h"
@@ -958,7 +959,9 @@ TbBool apply_health_to_thing(struct Thing *thing, HitPoints amount)
         new_health += amount;
         if (new_health >= cctrl->max_health)
             new_health = cctrl->max_health;
+        const HitPoints previous_health = thing->health;
         thing->health = new_health;
+        duel_diag10_event("HEAL", thing, amount, (long)new_health - previous_health, previous_health, 0);
         return true;
     }
     return false;
@@ -1141,7 +1144,11 @@ HitPoints apply_damage_to_thing(struct Thing *thing, HitPoints dmg, PlayerNumber
     switch (thing->class_id)
     {
     case TCls_Creature:
+        {
+        const HitPoints previous_health = thing->health;
         cdamage = apply_damage_to_creature(thing, dmg);
+        duel_diag10_event("DAMAGE", thing, dmg, cdamage, dealing_plyr_idx, previous_health);
+        }
         if (thing->health < 0)
         {
             struct CreatureControl* cctrl = creature_control_get_from_thing(thing);

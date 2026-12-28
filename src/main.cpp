@@ -12,6 +12,7 @@
  */
 /******************************************************************************/
 #include "pre_inc.h"
+#include "duel_diag10.h"
 #include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
@@ -2666,7 +2667,7 @@ static int duel_research_isolated(void)
     const char *enabled = getenv("KEEPERFX_DUEL_ISOLATED");
     return enabled && enabled[0] == '1' && enabled[1] == '\0'
         && game.game_kind == GKind_LocalGame
-        && game.loaded_level_number >= 9201 && game.loaded_level_number <= 9216;
+        && game.loaded_level_number >= 9201 && game.loaded_level_number <= 9213;
 }
 
 /* Optional batch controller. One local fixture per fresh process. The V1 trace
@@ -2764,30 +2765,6 @@ static bool duel_batch_begin(void)
     if (n != 2 || !players_are_enemies(0,1) || !players_are_enemies(1,0)) {
         duel_batch_fail("initial_creatures_or_hostility"); return false;
     }
-    /* R3 validation: symmetric, full-health principals with all learned
-     * instances ready. No pre-cast and no change to subsequent cooldowns. */
-    if (game.conf.crtr_conf.instances_count <= 1 || game.conf.crtr_conf.instances_count > INSTANCE_TYPES_MAX) {
-        duel_batch_fail("invalid_instance_count"); return false;
-    }
-    for (int owner = 0; owner < 2; ++owner) {
-        struct Thing *t = thing_get(duel_batch.principal[owner].index);
-        const struct Thing *opponent = thing_get(duel_batch.principal[1-owner].index);
-        struct CreatureControl *c = creature_control_get_from_thing(t);
-        if (c->instance_id != CrInst_NULL || c->spell_flags != 0 || c->inst_turn != 0) {
-            duel_batch_fail("initial_instance_or_spell"); return false;
-        }
-        t->move_angle_xy = get_angle_xy_to(&t->mappos, &opponent->mappos);
-        unsigned ready = 0;
-        for (int i = 1; i < game.conf.crtr_conf.instances_count; ++i) {
-            c->instance_use_turn[i] = (uint32_t)(0u - 10000u);
-            if (!creature_instance_is_available(t, i)) continue;
-            if (!creature_instance_has_reset(t, i)) {
-                duel_batch_fail("initial_instance_not_ready"); return false;
-            }
-            ++ready;
-        }
-        if (!ready) { duel_batch_fail("no_initial_instances"); return false; }
-    }
     duel_batch.seed = (uint32_t)seed;
     duel_batch.horizon = (unsigned long)horizon;
     duel_batch.fast = fast[0] == '1';
@@ -2798,19 +2775,10 @@ static bool duel_batch_begin(void)
     game.player_random_seed = duel_batch.seed * 9473u + 9479u;
     game.unsync_random_seed = duel_batch.seed * 9007u + 9011u;
     game.sound_random_seed = duel_batch.seed * 7919u + 7927u;
-    fprintf(duel_batch.result,"V,2\nstart,%d,%u,%lu,%d,%u,%u\n",
+    fprintf(duel_batch.result,"V,1\nstart,%d,%u,%lu,%d,%u,%u\n",
         (int)game.loaded_level_number,(unsigned)duel_batch.seed,duel_batch.horizon,
         (int)duel_batch.fast,(unsigned)thing_get(duel_batch.principal[0].index)->random_seed,
         (unsigned)thing_get(duel_batch.principal[1].index)->random_seed);
-    for (int owner = 0; owner < 2; ++owner) {
-        const struct Thing *t = thing_get(duel_batch.principal[owner].index);
-        fprintf(duel_batch.result,"ready,%d",owner);
-        for (int i = 1; i < game.conf.crtr_conf.instances_count; ++i) {
-            if (creature_instance_is_available(t, i) && creature_instance_has_reset(t, i))
-                fprintf(duel_batch.result,",%d",i);
-        }
-        fputc('\n',duel_batch.result);
-    }
     fflush(duel_batch.result);
     duel_batch.started = true;
     return true;
@@ -2851,6 +2819,146 @@ static void duel_batch_after_world(void)
     duel_batch.done = true;
 }
 
+/* Ten independent principals pairs. Diagnostic only: this controller observes
+ * world updates; it never sets AI, RNG, HP, abilities or creature positions. */
+struct Diag10Principal {
+    int index, model, owner;
+    unsigned long creation;
+};
+static struct {
+    bool started, done;
+    unsigned long count, first[10];
+    bool finished[10];
+    Diag10Principal p[10][2];
+    FILE *result;
+} diag10;
+
+static void diag10_fail(const char *reason)
+{
+    ERRORLOG("Duel diag10: %s", reason);
+    if (diag10.result) {
+        fprintf(diag10.result,"error,%s\n",reason);
+        fclose(diag10.result);
+        diag10.result = NULL;
+    }
+    diag10.done = true;
+    exit_keeper = true;
+}
+
+static int diag10_arena_at(const struct Thing *t)
+{
+    for (int ar = 0; ar < 10; ++ar) {
+        const long x0 = (20 + 9 * (ar % 5)) * 768L;
+        const long y0 = (30 + 9 * (ar / 5)) * 768L;
+        if (t->mappos.x.val >= x0 && t->mappos.x.val < x0 + 3840L &&
+            t->mappos.y.val >= y0 && t->mappos.y.val < y0 + 3840L) return ar;
+    }
+    return -1;
+}
+
+static bool diag10_begin(void)
+{
+    if (!duel_diag10_enabled()) return true;
+    if (diag10.started) return !diag10.done;
+    const char *path = getenv("KEEPERFX_DUEL_RESULT");
+    const char *trace = getenv("KEEPERFX_DUEL_TRACE");
+    const char *context = getenv("KEEPERFX_DUEL_CONTEXT");
+    const char *events = getenv("KEEPERFX_DUEL_EVENTS");
+    if (!path || !*path || !trace || !*trace || !context || !*context || !events || !*events ||
+        strcmp(path,trace)==0 || strcmp(path,context)==0 || strcmp(path,events)==0 ||
+        strcmp(trace,context)==0 || strcmp(trace,events)==0 || strcmp(context,events)==0 ||
+        network_is_active() || game.play_gameturn != 0 || game.packet_load_enable || game.packet_save_enable ||
+        duel_batch_requested() || !players_are_enemies(0,1) || !players_are_enemies(1,0)) {
+        diag10_fail("invalid_start_or_environment"); return false;
+    }
+    diag10.result = fopen(path,"wb");
+    if (!diag10.result) { diag10_fail("result_open"); return false; }
+    fputs("V,1\nstart,9213,10,36000\n", diag10.result);
+    unsigned n = 0;
+    for (int i = 1; i < THINGS_COUNT; ++i) {
+        const struct Thing *t = thing_get(i);
+        if (!thing_exists(t)) continue;
+        if (t->class_id != TCls_Creature) continue;
+        const int ar = diag10_arena_at(t);
+        if (ar < 0 || t->owner > 1 || diag10.p[ar][t->owner].index) {
+            diag10_fail("initial_arena_or_owner"); return false;
+        }
+        const int expected_model = ((ar % 2) == t->owner) ? 52 : 72;
+        const struct CreatureControl *c = creature_control_get_from_thing(t);
+        const long x0 = (20 + 9 * (ar % 5)) * 768L;
+        const long y0 = (30 + 9 * (ar / 5)) * 768L;
+        if (creature_control_invalid(c) || c->exp_level != 9 || c->max_health <= 0 ||
+            t->health != c->max_health || t->model != expected_model ||
+            t->mappos.x.val != x0 + (t->owner == 0 ? 1000 : 2800) ||
+            t->mappos.y.val != y0 + 1800) {
+            diag10_fail("initial_creature_model_level_health_or_position"); return false;
+        }
+        Diag10Principal &p = diag10.p[ar][t->owner];
+        p.index = i; p.creation = (unsigned long)t->creation_turn;
+        p.owner = t->owner; p.model = t->model;
+        fprintf(diag10.result,"principal,%d,%d,%d,%lu,%d,%ld,%ld,%ld,%ld,%u\n",
+            ar+1, p.owner, p.index, p.creation, p.model, (long)c->max_health,
+            (long)t->mappos.x.val, (long)t->mappos.y.val, (long)t->mappos.z.val, (unsigned)t->random_seed);
+        duel_diag10_event("PRINCIPAL", t, ar+1, (long)c->max_health, (long)c->exp_level+1, (long)t->random_seed);
+        ++n;
+    }
+    if (n != 20) { diag10_fail("initial_creature_count"); return false; }
+    fflush(diag10.result);
+    diag10.started = true;
+    return true;
+}
+
+static void diag10_after_world(void)
+{
+    if (!diag10.started || diag10.done) return;
+    ++diag10.count;
+    unsigned finished = 0;
+    for (int ar=0; ar<10; ++ar) {
+        if (diag10.finished[ar]) { ++finished; continue; }
+        unsigned live = 0;
+        int survivor = -1;
+        long hp = 0;
+        for (int owner=0; owner<2; ++owner) {
+            const Diag10Principal &p = diag10.p[ar][owner];
+            const struct Thing *t = thing_get(p.index);
+            if (!thing_exists(t) || t->class_id != TCls_Creature || (unsigned long)t->creation_turn != p.creation) continue;
+            const struct CreatureControl *c = creature_control_get_from_thing(t);
+            if (creature_control_invalid(c) || t->owner != p.owner || t->model != p.model || c->exp_level != 9 || diag10_arena_at(t) != ar) {
+                diag10_fail("principal_identity_or_arena_changed"); return;
+            }
+            if (c->combat_flags & (CmbtF_Melee | CmbtF_Ranged | CmbtF_Waiting)) {
+                const struct Thing *enemy = thing_get(c->combat.battle_enemy_idx);
+                if (thing_exists(enemy) && enemy->class_id == TCls_Creature && diag10_arena_at(enemy) != ar) {
+                    diag10_fail("cross_arena_target"); return;
+                }
+            }
+            ++live; survivor = owner; hp = t->health;
+        }
+        if (!diag10.first[ar] && live < 2) diag10.first[ar] = diag10.count;
+        const char *reason = NULL;
+        int winner = -1;
+        if (!diag10.first[ar] && diag10.count >= 36000) reason = "living_horizon";
+        else if (diag10.first[ar] && live == 0) reason = "both_removed";
+        else if (diag10.first[ar] && diag10.count == diag10.first[ar]+100) {
+            if (live != 1) { diag10_fail("principal_reappeared"); return; }
+            if (hp < 0) reason = "lethal_hp_at_deadline";
+            else { reason = "survived_100"; winner = survivor; }
+        }
+        if (!reason) continue;
+        fprintf(diag10.result,"arena_end,%d,%lu,%lu,%s,%d,%ld\n",
+            ar+1, diag10.count, diag10.first[ar], reason, winner, hp);
+        fflush(diag10.result);
+        diag10.finished[ar] = true;
+        ++finished;
+    }
+    if (finished == 10) {
+        fprintf(diag10.result,"end,%lu,10\n",diag10.count);
+        if (fclose(diag10.result) != 0) ERRORLOG("Duel diag10 result close failed");
+        diag10.result = NULL;
+        diag10.done = true;
+    }
+}
+
 void update(void)
 {
     struct PlayerInfo *player;
@@ -2880,9 +2988,10 @@ void update(void)
         update_creature_pool_state();
         if ((get_gameturn() & 0x01) != 0)
             update_animating_texture_maps();
-        if (!duel_batch_begin()) return;
+        if (!duel_batch_begin() || !diag10_begin()) return;
         update_things();
         duel_batch_after_world();
+        diag10_after_world();
         process_rooms();
         process_dungeons();
         update_research();
@@ -2912,7 +3021,7 @@ void update(void)
         creature_stats_debug_dump();
 #endif
         game.play_gameturn++;
-        if (duel_batch.done) exit_keeper = true;
+        if (duel_batch.done || diag10.done) exit_keeper = true;
     }
 
     message_update();

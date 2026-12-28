@@ -17,6 +17,7 @@
  */
 /******************************************************************************/
 #include "pre_inc.h"
+#include "duel_diag10.h"
 #include <assert.h>
 #include <stdlib.h>
 
@@ -1480,6 +1481,7 @@ void first_apply_spell_effect_to_thing(struct Thing *thing, SpellKind spell_idx,
         || spell_is_continuous(spell_idx, duration))
         {
             fill_spell_slot(thing, spell_idx, duration, spell_level, plyr_idx, i);
+            duel_diag10_event("SPELL_SLOT_SET", thing, spell_idx, duration, spell_level, plyr_idx);
             update_aura_effect_to_thing(thing, spell_idx);
         }
     }
@@ -1502,6 +1504,7 @@ void reapply_spell_effect_to_thing(struct Thing *thing, SpellKind spell_idx, Crt
         cspell->duration = duration;
         cspell->caster_level = spell_level;
         cspell->caster_owner = plyr_idx;
+        duel_diag10_event("SPELL_SLOT_REFRESH", thing, spell_idx, duration, spell_level, plyr_idx);
         update_aura_effect_to_thing(thing, spell_idx);
     }
     return;
@@ -1515,6 +1518,7 @@ void apply_spell_effect_to_thing(struct Thing *thing, SpellKind spell_idx, CrtrE
         ERRORLOG("Invalid creature %s index %d tried to accept spell %s", thing_model_name(thing), (int)thing->index, spell_code_name(spell_idx));
         return; // Exit the function, control is invalid.
     }
+    duel_diag10_event("SPELL_ATTEMPT", thing, spell_idx, spell_level, plyr_idx, (long)cctrl->spell_flags);
     struct SpellConfig *spconf = get_spell_config(spell_idx);
     if (spell_config_is_invalid(spconf))
     {
@@ -1591,6 +1595,7 @@ void terminate_thing_spell_effect(struct Thing *thing, SpellKind spell_idx)
     if (slot_idx >= 0)
     {
         free_spell_slot(thing, slot_idx);
+        duel_diag10_event("SPELL_SLOT_END", thing, spell_idx, slot_idx, 0, 0);
     }
     return;
 }
@@ -2596,7 +2601,7 @@ static int duel_research_isolated(void)
     const char *enabled = getenv("KEEPERFX_DUEL_ISOLATED");
     return enabled && enabled[0] == '1' && enabled[1] == '\0'
         && game.game_kind == GKind_LocalGame
-        && game.loaded_level_number >= 9201 && game.loaded_level_number <= 9216;
+        && game.loaded_level_number >= 9201 && game.loaded_level_number <= 9213;
 }
 
 TngUpdateRet process_creature_state(struct Thing *thing)
@@ -3919,6 +3924,7 @@ void thing_fire_shot(struct Thing *firing, struct Thing *target, ThingModel shot
             shotng->health = shotst->health;
             shotng->parent_idx = firing->index;
             shotng->shot.target_idx = target_idx;
+            duel_diag10_event("SHOT_CREATED", shotng, firing->index, target_idx, damage, shotst->fire_logic);
         }
         break;
     }
@@ -3968,6 +3974,8 @@ void thing_fire_shot(struct Thing *firing, struct Thing *target, ThingModel shot
     if (!thing_is_invalid(shotng))
     {
       damage = shotng->shot.damage;
+      if (shotst->fire_logic != ShFL_Hail)
+          duel_diag10_event("SHOT_CREATED", shotng, firing->index, target_idx, damage, shotst->fire_logic);
       // Special debug code that shows amount of damage the shot will make
       if (flag_is_set(start_params.debug_flags, DFlg_ShotsDamage))
           create_price_effect(&pos1, my_player_number, damage);
@@ -4233,15 +4241,7 @@ long creature_instance_has_reset(const struct Thing *thing, long inst_idx)
     long ritime;
     const struct CreatureControl* cctrl = creature_control_get_from_thing(thing);
     const struct InstanceInfo* inst_inf = creature_instance_info_get(inst_idx);
-    /* Diagnostic-only pre-aged timestamp, set once for the two principals.
-     * Explicit handling also works on hosts with 64-bit long. Normal casts
-     * replace the timestamp and follow the unchanged cooldown calculation. */
-    long delta;
-    if (cctrl->instance_use_turn[inst_idx] == (uint32_t)(0u - 10000u)
-        && duel_research_isolated())
-        delta = (long)get_gameturn() + 10000L;
-    else
-        delta = (long)get_gameturn() - (long)cctrl->instance_use_turn[inst_idx];
+    long delta = (long)get_gameturn() - (long)cctrl->instance_use_turn[inst_idx];
     if ((thing->alloc_flags & TAlF_IsControlled) != 0)
     {
         ritime = inst_inf->fp_reset_time + cctrl->inst_total_turns - cctrl->inst_action_turns;
@@ -4376,6 +4376,7 @@ void set_creature_instance(struct Thing *thing, CrInstance inst_idx, long targtn
     cctrl->inst_turn = 0;
     cctrl->inst_total_turns = itime;
     cctrl->inst_action_turns = aitime;
+    duel_diag10_event("INSTANCE_START", thing, inst_idx, targtng_idx, itime, aitime);
     i = get_creature_model_graphics(thing->model,inst_inf->graphics_idx);
 
     //Animations loop so they end with the starting frame again

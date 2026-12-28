@@ -17,6 +17,7 @@
  */
 /******************************************************************************/
 #include "pre_inc.h"
+#include "duel_diag10.h"
 #include "creature_instances.h"
 
 #include "globals.h"
@@ -416,6 +417,7 @@ void process_creature_instance(struct Thing *thing)
         if (!cctrl->inst_repeat)
         {
             SYNCDBG(18,"Finalize %s for %s index %d.",creature_instance_code_name(cctrl->instance_id),thing_model_name(thing),(int)thing->index);
+            duel_diag10_event("INSTANCE_END", thing, cctrl->instance_id, cctrl->targtng_idx, cctrl->inst_turn, 0);
             cctrl->instance_id = CrInst_NULL;
             thing->creature.volley_fire = false;
             thing->creature.volley_repeat = 0;
@@ -433,6 +435,7 @@ void process_creature_instance(struct Thing *thing)
             if (creature_instances_func_list[inst_inf->func_idx] != NULL)
             {
                 SYNCDBG(18,"Executing %s for %s index %d.",creature_instance_code_name(cctrl->instance_id),thing_model_name(thing),(int)thing->index);
+                duel_diag10_event("INSTANCE_EXECUTE", thing, cctrl->instance_id, cctrl->targtng_idx, inst_inf->func_idx, inst_inf->func_params[0]);
                 creature_instances_func_list[inst_inf->func_idx](thing, inst_inf->func_params);
                 if (thing->creature.volley_repeat > 0)
                 {

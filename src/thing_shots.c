@@ -17,6 +17,7 @@
  */
 /******************************************************************************/
 #include "pre_inc.h"
+#include "duel_diag10.h"
 #include "config_magic.h"
 #include "thing_shots.h"
 
@@ -1087,6 +1088,7 @@ long melee_shot_hit_creature_at(struct Thing *shotng, struct Thing *trgtng, stru
     struct Thing* shooter = get_parent_thing(shotng);
     struct CreatureControl* tgcctrl = creature_control_get_from_thing(trgtng);
     long damage = get_damage_of_melee_shot(shotng, trgtng, flag_is_set(shotst->model_flags, ShMF_NeverBlock));
+    duel_diag10_event("MELEE_RESOLVED", shotng, trgtng->index, shotng->parent_idx, damage, 0);
     if (damage > 0)
     {
         if (shotst->hit_creature.sndsample_idx > 0)
@@ -1209,6 +1211,7 @@ long shot_hit_creature_at(struct Thing *shotng, struct Thing *trgtng, struct Coo
     if (((shotst->model_flags & ShMF_NoHit) != 0) || (trgtng->health < 0)) {
         return 0;
     }
+    duel_diag10_event("SHOT_CONTACT", shotng, trgtng->index, shotng->parent_idx, shotng->shot.damage, (long)shotst->model_flags);
     // Two fighting creatures gives experience
     if (thing_is_creature(shooter) && thing_is_creature(trgtng))
     {
@@ -1220,6 +1223,7 @@ long shot_hit_creature_at(struct Thing *shotng, struct Thing *trgtng, struct Coo
     }
     if (creature_under_spell_effect(trgtng, CSAfF_Rebound) && !flag_is_set(shotst->model_flags, ShMF_ReboundImmune))
     {
+        duel_diag10_event("SHOT_REBOUND", shotng, trgtng->index, shotng->parent_idx, 0, 0);
         struct Thing* killertng = get_parent_thing(shotng);
         if (!thing_is_invalid(killertng))
         {

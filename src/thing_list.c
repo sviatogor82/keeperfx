@@ -17,6 +17,7 @@
  */
 /******************************************************************************/
 #include "pre_inc.h"
+#include "duel_diag10.h"
 #include "thing_list.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -1128,7 +1129,37 @@ static int duel_research_isolated(void)
     const char *enabled = getenv("KEEPERFX_DUEL_ISOLATED");
     return enabled && enabled[0] == '1' && enabled[1] == '\0'
         && game.game_kind == GKind_LocalGame
-        && game.loaded_level_number >= 9201 && game.loaded_level_number <= 9216;
+        && game.loaded_level_number >= 9201 && game.loaded_level_number <= 9213;
+}
+
+int duel_diag10_enabled(void)
+{
+    const char *enabled = getenv("KEEPERFX_DUEL_DIAG10");
+    return enabled && enabled[0] == '1' && enabled[1] == '\0'
+        && duel_research_isolated() && game.loaded_level_number == 9213;
+}
+
+/* Single chronological stream for all hooks. No RNG or game-state writes. */
+void duel_diag10_event(const char *event, const struct Thing *thing, long a, long b, long c, long d)
+{
+    static FILE *out = NULL;
+    static unsigned long sequence = 0;
+    static int attempted = 0;
+    if (!duel_diag10_enabled()) return;
+    if (!attempted) {
+        const char *path = getenv("KEEPERFX_DUEL_EVENTS");
+        attempted = 1;
+        if (path && *path) out = fopen(path, "wb");
+        if (!out) { ERRORLOG("Duel diag10 cannot open event file"); return; }
+        fputs("seq,tick,event,id,creation,model,owner,x,y,z,hp,a,b,c,d\n", out);
+    }
+    if (!out || !thing) return;
+    fprintf(out, "%lu,%lu,%s,%d,%ld,%d,%d,%ld,%ld,%ld,%ld,%ld,%ld,%ld,%ld\n",
+        ++sequence, (unsigned long)game.play_gameturn, event, (int)thing->index,
+        (long)thing->creation_turn, (int)thing->model, (int)thing->owner,
+        (long)thing->mappos.x.val, (long)thing->mappos.y.val, (long)thing->mappos.z.val,
+        (long)thing->health, a,b,c,d);
+    fflush(out);
 }
 
 static void duel_research_context(void)
@@ -1143,15 +1174,20 @@ static void duel_research_context(void)
         (int)player_exists(get_player(1)), (int)players_are_enemies(0,1),
         (int)players_are_enemies(1,0),
         !!(game.view_mode_flags & GNFldD_ComputerPlayerProcessing), (unsigned long)game.play_gameturn);
-    for (int y = 119; y <= 135; ++y) {
-        for (int x = 119; x <= 135; ++x) {
+    const int arenas = duel_diag10_enabled() ? 10 : 1;
+    for (int ar = 0; ar < arenas; ++ar) {
+      const int x0 = (arenas == 10 ? (20 + 9 * (ar % 5)) * 3 : 120) - 1;
+      const int y0 = (arenas == 10 ? (30 + 9 * (ar / 5)) * 3 : 120) - 1;
+      for (int y = y0; y <= y0 + 16; ++y) {
+        for (int x = x0; x <= x0 + 16; ++x) {
             const struct Map *blk = get_map_block_at(x,y);
             const struct SlabMap *slab = get_slabmap_for_subtile(x,y);
             fprintf(f, "S,%d,%d,%d,%d,%d\n", x,y,(int)slab->kind,
                 !!(blk->flags & SlbAtFlg_Blocking), (int)get_map_floor_height(blk));
         }
     }
-    fputs("Z,289\n", f);
+    }
+    fprintf(f, "Z,%d\n", 289 * arenas);
     fclose(f);
 }
 
@@ -1188,6 +1224,12 @@ static void duel_research_capture(const char *phase)
                 (int)c->instance_id, (int)c->inst_turn, (unsigned long)c->spell_flags,
                 (int)c->targtng_idx, (int)t->active_state, (int)t->next_of_class,
                 (int)t->move_angle_xy);
+            if (duel_diag10_enabled()) {
+                fprintf(out, "D,%d,%d,%ld,%d,%d,%d,%d,%d,%u\n", i,
+                    (int)c->combat.battle_enemy_idx, (long)c->combat.battle_enemy_crtn,
+                    (int)c->combat_flags, (int)c->force_visible, (int)c->frozen_on_hit,
+                    (int)c->inst_total_turns, (int)c->inst_action_turns, (unsigned)t->random_seed);
+            }
             ++count;
         } else if (t->class_id == TCls_Shot || t->class_id == TCls_Effect) {
             fprintf(out, "O,%d,%ld,%d,%d,%d,%d,%ld,%ld,%ld,%ld\n",
