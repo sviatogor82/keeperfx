@@ -3130,6 +3130,16 @@ struct Thing *check_place_to_pickup_crate(const struct Thing *creatng, MapSubtlC
  * @param thing The digger creature.
  * @return Gives 1 if the digger was ordered to go into treasure room, 0 otherwise.
  */
+struct WorkerGoldDepositRetry {
+    GameTurn turn;
+    uint32_t epoch, revision;
+    int32_t creation;
+    MapSubtlCoord x, y;
+    PlayerNumber owner;
+    TbBool lava, passdoors, valid;
+};
+static struct WorkerGoldDepositRetry gold_deposit_retry[THINGS_COUNT];
+
 long check_out_imp_has_money_for_treasure_room(struct Thing *thing)
 {
     struct Room *room;
@@ -3138,20 +3148,31 @@ long check_out_imp_has_money_for_treasure_room(struct Thing *thing)
     if (thing->creature.gold_carried <= 0) {
         return 0;
     }
-    // Find a treasure room to drop the money
+    struct WorkerGoldDepositRetry *retry = thing->index > 0 && thing->index < THINGS_COUNT ?
+        &gold_deposit_retry[thing->index] : NULL;
+    GameTurn now = get_gameturn();
+    uint32_t epoch = ariadne_worker_access_epoch(), revision = ariadne_route_query_revision();
+    TbBool lava = creature_can_travel_over_lava(thing);
+    TbBool passdoors = creature_stats_get_from_thing(thing)->can_go_locked_doors;
+    if (retry && retry->valid && retry->epoch == epoch && retry->revision == revision &&
+        retry->creation == thing->creation_turn && retry->owner == thing->owner &&
+        retry->x == thing->mappos.x.stl.num && retry->y == thing->mappos.y.stl.num &&
+        retry->lava == lava && retry->passdoors == passdoors && now >= retry->turn &&
+        now - retry->turn < WORKER_ACCESS_RETRY_TURNS)
+        return 0;
     struct Coord3d pos;
     room = worker_find_delivery_room(thing, &thing->mappos, RoRoF_GoldStorage, NULL, NULL, &pos, NULL);
-    if (room_is_invalid(room))
+    if (!room_is_invalid(room) && setup_person_move_to_coord(thing, &pos, NavRtF_Physical))
     {
-        // Check why the treasure room search failed and inform the player
-        update_cannot_find_room_of_role_wth_spare_capacity_event(thing->owner, thing, RoRoF_GoldStorage);
-        return 0;
-    }
-    if (setup_person_move_to_coord(thing, &pos, NavRtF_Physical))
-    {
+        if (retry) retry->valid = false;
         thing->continue_state = CrSt_ImpDropsGold;
         return 1;
     }
+    if (retry)
+        *retry = (struct WorkerGoldDepositRetry){now,epoch,revision,thing->creation_turn,
+            thing->mappos.x.stl.num,thing->mappos.y.stl.num,thing->owner,lava,passdoors,true};
+    if (room_is_invalid(room))
+        update_cannot_find_room_of_role_wth_spare_capacity_event(thing->owner, thing, RoRoF_GoldStorage);
     return 0;
 }
 

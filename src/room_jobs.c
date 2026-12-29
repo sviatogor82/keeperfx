@@ -299,7 +299,7 @@ struct Thing *find_object_in_room_for_creature_matching_bool_filter(struct Thing
             subtile_coord_center(stl_x), subtile_coord_center(stl_y), -1, matcher_cb);
         if (!thing_is_invalid(tmptng))
         {
-            if (creature_can_navigate_to_with_storage(creatng, &tmptng->mappos, NavRtF_Default))
+            if (creature_can_navigate_to_with_storage(creatng, &tmptng->mappos, room->owner == creatng->owner ? NavRtF_Physical : NavRtF_Default))
             {
                 rettng = tmptng;
                 if (selected > 0)
@@ -352,7 +352,7 @@ TbBool creature_setup_adjacent_move_for_job_within_room_f(struct Thing *creatng,
     }
     if (result)
     {
-        if (!setup_person_move_to_position_f(creatng, pos.x.stl.num, pos.y.stl.num, NavRtF_Default, func_name)) {
+        if (!setup_person_move_to_position_f(creatng, pos.x.stl.num, pos.y.stl.num, room->owner == creatng->owner ? NavRtF_Physical : NavRtF_Default, func_name)) {
             ERRORLOG("%s: Cannot move %s index %d in %s room",func_name,thing_model_name(creatng),(int)creatng->index,room_code_name(room->kind));
             result = false;
         }
@@ -371,6 +371,7 @@ TbBool creature_setup_adjacent_move_for_job_within_room_f(struct Thing *creatng,
  */
 TbBool creature_setup_random_move_for_job_in_room_f(struct Thing *creatng, struct Room *room, CreatureJob jobpref, NaviRouteFlags nav_flags, const char *func_name)
 {
+    if (nav_flags == NavRtF_Default && room->owner == creatng->owner) nav_flags = NavRtF_Physical;
     struct Coord3d pos;
     TbBool result;
     unsigned long room_area = get_flags_for_job(jobpref) & (JoKF_WorkOnAreaBorder|JoKF_WorkOnAreaCenter);
@@ -443,6 +444,7 @@ short send_creature_to_room(struct Thing *creatng, struct Room *room, CreatureJo
  */
 TbBool setup_random_head_for_room(struct Thing *thing, struct Room *room, unsigned char move_flags)
 {
+    if (move_flags == NavRtF_Default && room->owner == thing->owner) move_flags = NavRtF_Physical;
     struct Coord3d pos;
     if (room->kind == RoK_ENTRANCE)
     {

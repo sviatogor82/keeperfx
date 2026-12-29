@@ -2018,6 +2018,8 @@ static TbBool room_route_point_valid(const struct Thing *thing, struct Coord3d *
     if (point_kind == WorkerRoomPoint_Gold)
     {
         if (x != slab_subtile_center(subtile_slab(x)) || y != slab_subtile_center(subtile_slab(y))) return false;
+        const struct RoomConfigStats *roomst = get_room_kind_stats(room->kind);
+        if (roomst->storage_height >= 0 && get_floor_filled_subtiles_at(x, y) != roomst->storage_height) return false;
         long wealth = game.conf.rules[room->owner].game.gold_per_hoard / get_wealth_size_types_count();
         long capacity = wealth * room->total_capacity / room->slabs_count;
         const struct Thing *hoard = find_gold_hoarde_at(x, y);
@@ -2152,7 +2154,7 @@ static long room_route_query(const struct Thing *thing, const struct Room *room,
         return -1;
     }
     if (nav_flags == NavRtF_Default && room->owner == thing->owner) nav_flags = NavRtF_Physical;
-    long radius = subtile_coord(thing_nav_block_sizexy(thing), 0) / 2;
+    long radius = thing_nav_sizexy(thing) / 2;
     struct WorkerAccessQuery access = {0};
     if (nav_flags & NavRtF_Physical) access = ariadne_worker_access_query(thing,src);
     struct Coord3d candidate;
@@ -2194,7 +2196,7 @@ long find_random_worker_delivery_position(const struct Thing *thing, const struc
     for (unsigned long i = 0; i < start && slab != 0; i++)
         slab = get_next_slab_number_in_room(slab);
     if (slab == 0) { ERRORLOG("Invalid slab list for worker delivery"); return -1; }
-    long radius = subtile_coord(thing_nav_block_sizexy(thing), 0) / 2;
+    long radius = thing_nav_sizexy(thing) / 2;
     struct WorkerAccessQuery access = ariadne_worker_access_query(thing,src);
     unsigned int route_probes = 0;
     for (unsigned long visited = 0; visited < room->slabs_count; visited++)

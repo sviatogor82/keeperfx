@@ -3302,83 +3302,13 @@ TbBool is_creature_other_than_given_waiting_at_closed_door_on_subtile(MapSubtlCo
 
 short creature_wait_at_treasure_room_door(struct Thing *creatng)
 {
-    MapSubtlCoord base_stl_x = creatng->mappos.x.stl.num;
-    MapSubtlCoord base_stl_y = creatng->mappos.y.stl.num;
-    struct CreatureModelConfig* crconf = creature_stats_get_from_thing(creatng);
-    struct CreatureControl* cctrl = creature_control_get_from_thing(creatng);
-    struct Thing *doortng;
-    if (cctrl->blocking_door_id > 0)
-    {
-        struct Room *room = room_get(cctrl->target_room_id);
-        if (!room_is_invalid(room))
-        {
-            // if there's another route to the current target room, take it
-            struct Coord3d roompos;
-            roompos.x.val = subtile_coord_center(room->central_stl_x);
-            roompos.y.val = subtile_coord_center(room->central_stl_y);
-            roompos.z.val = get_floor_height_at(&roompos);
-            if (creature_can_navigate_to(creatng, &roompos, NavRtF_Default))
-            {
-                cctrl->blocking_door_id = 0;
-                internal_set_thing_state(creatng, creatng->continue_state);
-                return 1;
-            }
-            else
-            {
-                // look for another Treasure Room
-                unsigned char navtype;
-                room = get_room_for_thing_salary(creatng, &navtype);
-                if (!room_is_invalid(room))
-                {
-                    if (room->index != cctrl->target_room_id)
-                    {
-                        cctrl->target_room_id = room->index;
-                        cctrl->collided_door_subtile = 0;
-                        internal_set_thing_state(creatng, creatng->continue_state);
-                        return CrCkRet_Continue;
-                    }
-                }
-            }
-        }
-        doortng = thing_get(cctrl->blocking_door_id);
-    }
-    else
-    {
-        doortng = INVALID_THING;
-    }
-    if (!thing_is_deployed_door(doortng) || ((get_gameturn() - doortng->creation_turn) <= 3) || !doortng->door.is_locked)
-    {
-        internal_set_thing_state(creatng, CrSt_CreatureWantsSalary);
-        return 1;
-    }
-    anger_apply_anger_to_creature(creatng, crconf->annoy_queue, AngR_NotPaid, 1);
-    EventIndex evidx = event_create_event_or_update_nearby_existing_event(creatng->mappos.x.val, creatng->mappos.y.val, EvKind_WorkRoomUnreachable, creatng->owner, RoK_TREASURE);
-    if (evidx > 0)
-    {
-        output_room_message(creatng->owner, RoK_TREASURE, OMsg_RoomNoRoute);
-    }
-    if (is_creature_other_than_given_waiting_at_closed_door_on_subtile(base_stl_x, base_stl_y, creatng))
-    {
-        int i = 0;
-        int n = THING_RANDOM(creatng, SMALL_AROUND_SLAB_LENGTH);
-        for (i = 0; i < SMALL_AROUND_SLAB_LENGTH; i++)
-        {
-            MapSubtlCoord stl_x = base_stl_x + small_around[n].delta_x;
-            MapSubtlCoord stl_y = base_stl_y + small_around[n].delta_y;
-            struct Map* mapblk = get_map_block_at(stl_x, stl_y);
-            if (((mapblk->flags & SlbAtFlg_Blocking) == 0) && !terrain_toxic_for_creature_at_position(creatng, stl_x, stl_y))
-            {
-                if (setup_person_move_to_position(creatng, stl_x, stl_y, 0) ) {
-                    creatng->continue_state = CrSt_CreatureWaitAtTreasureRoomDoor;
-                    return 1;
-                }
-            }
-            n = (n+1) % SMALL_AROUND_SLAB_LENGTH;
-        }
-        ERRORLOG("Could not find position to wait");
-    }
-    creature_turn_to_face(creatng, &doortng->mappos);
-    return 0;
+    // Legacy saved queue state: select a physically reachable treasury anew.
+    struct CreatureControl *cctrl = creature_control_get_from_thing(creatng);
+    cctrl->blocking_door_id = 0;
+    cctrl->collided_door_subtile = 0;
+    cctrl->target_room_id = 0;
+    internal_set_thing_state(creatng, CrSt_CreatureWantsSalary);
+    return 1;
 }
 
 short creature_wants_a_home(struct Thing *creatng)
@@ -3397,7 +3327,7 @@ short creature_wants_a_home(struct Thing *creatng)
     struct Thing* lairtng = thing_get(cctrl->lairtng_idx);
     if (thing_exists(lairtng))
     {
-        if (setup_person_move_to_coord(creatng, &lairtng->mappos, NavRtF_Default) == 1)
+        if (setup_person_move_to_coord(creatng, &lairtng->mappos, NavRtF_Physical) == 1)
         {
             creatng->continue_state = CrSt_CreatureDoingNothing;
             return 1;
@@ -3409,39 +3339,17 @@ short creature_wants_a_home(struct Thing *creatng)
 
 struct Room* get_room_for_thing_salary(struct Thing* creatng, unsigned char *navtype)
 {
-    RoomKind job_rrole = get_room_role_for_job(Job_TAKE_SALARY);
+    *navtype = NavRtF_Physical;
+    RoomRole job_rrole = get_room_role_for_job(Job_TAKE_SALARY);
     if (!player_has_room_of_role(creatng->owner, job_rrole))
-    {
         return INVALID_ROOM;
-    }
-
-    struct Room* room = find_nearest_room_of_role_for_thing_with_used_capacity(creatng, creatng->owner, job_rrole, NavRtF_Default, 1);
-    if (!room_is_invalid(room))
-    {
-        return room;
-    }
-    else
-    {
-        room = find_nearest_room_of_role_for_thing_with_used_capacity(creatng, creatng->owner, job_rrole, NavRtF_NoOwner, 1);
-    }
+    struct Room* room = find_nearest_room_of_role_for_thing_with_used_capacity(creatng, creatng->owner, job_rrole, *navtype, 1);
     if (room_is_invalid(room))
     {
         struct Dungeon* dungeon = get_players_num_dungeon(creatng->owner);
         long salary = calculate_correct_creature_pay(creatng);
         if (dungeon->offmap_money_owned >= salary)
-        {
-
-            room = find_nearest_room_of_role_for_thing(creatng, creatng->owner, job_rrole, NavRtF_Default);
-            if (room_is_invalid(room))
-            {
-                // There seem to be a correct room, but we can't reach it
-                output_room_message(creatng->owner, job_rrole, OMsg_RoomNoRoute);
-            }
-        }
-    }
-    else
-    {
-        *navtype = NavRtF_NoOwner;
+            room = find_nearest_room_of_role_for_thing(creatng, creatng->owner, job_rrole, *navtype);
     }
     return room;
 }
@@ -3450,7 +3358,6 @@ short creature_wants_salary(struct Thing *creatng)
 {
     SYNCDBG(8,"Starting for %s index %d owner %d", thing_model_name(creatng),(int)creatng->index,(int)creatng->owner);
     TRACE_THING(creatng);
-    struct Coord3d pos;
     unsigned char navtype;
     struct Room* room = get_room_for_thing_salary(creatng,&navtype);
     struct CreatureControl* cctrl = creature_control_get_from_thing(creatng);
@@ -3470,28 +3377,13 @@ short creature_wants_salary(struct Thing *creatng)
         set_start_state(creatng);
         return 1;
     }
-    else
+    if (creature_setup_random_move_for_job_in_room(creatng, room, Job_TAKE_SALARY, navtype))
     {
-        if (navtype == NavRtF_NoOwner)
-        {
-            if (find_reachable_room_position(creatng, room, NavRtF_NoOwner, RoArC_ANY, INT32_MAX, &pos) >= 0)
-            {
-                if (setup_person_move_to_coord(creatng, &pos, NavRtF_NoOwner))
-                {
-                    creatng->continue_state = CrSt_CreatureTakeSalary;
-                    cctrl->target_room_id = room->index;
-                }
-            }
-        }
-        else
-        {
-            if (creature_setup_random_move_for_job_in_room(creatng, room, Job_TAKE_SALARY, NavRtF_Default))
-            {
-                creatng->continue_state = CrSt_CreatureTakeSalary;
-                cctrl->target_room_id = room->index;
-            }
-        }
+        creatng->continue_state = CrSt_CreatureTakeSalary;
+        cctrl->target_room_id = room->index;
     }
+    else
+        set_start_state(creatng);
     return 1;
 }
 
@@ -3874,64 +3766,24 @@ CrCheckRet move_check_persuade(struct Thing *creatng)
 
 CrCheckRet move_check_wait_at_door_for_wage(struct Thing *creatng)
 {
-  struct CreatureControl *cctrl = creature_control_get_from_thing(creatng);
-  struct Thing *doortng;
-  struct Room *room;
-  if (cctrl->collided_door_subtile != 0)
-  {
-      room = room_get(cctrl->target_room_id);
-      if (!room_is_invalid(room))
-      {
-          // if there's another route to the current target room, take it
-          struct Coord3d roompos;
-          roompos.x.val = subtile_coord_center(room->central_stl_x);
-          roompos.y.val = subtile_coord_center(room->central_stl_y);
-          roompos.z.val = get_floor_height_at(&roompos);
-          if (creature_can_navigate_to(creatng, &roompos, NavRtF_Default))
-          {
-              cctrl->collided_door_subtile = 0;
-              internal_set_thing_state(creatng, creatng->continue_state);
-              return CrCkRet_Continue;
-          }
-          else
-          {
-              // look for another Treasure Room
-              unsigned char navtype;
-              room = get_room_for_thing_salary(creatng, &navtype);
-              if (!room_is_invalid(room))
-              {
-                  if (room->index != cctrl->target_room_id)
-                  {
-                      cctrl->target_room_id = room->index;
-                      cctrl->collided_door_subtile = 0;
-                      internal_set_thing_state(creatng, creatng->continue_state);
-                      return CrCkRet_Continue;
-                  }
-              }
-          }
-      }
-      doortng = get_door_for_position(stl_num_decode_x(cctrl->collided_door_subtile), stl_num_decode_y(cctrl->collided_door_subtile));
-      if (thing_exists(doortng))
-      {
-        internal_set_thing_state(creatng, CrSt_CreatureWaitAtTreasureRoomDoor);
-        cctrl->blocking_door_id = doortng->index;
-        cctrl->collided_door_subtile = 0;
-        return CrCkRet_Continue;
-      }
-  }
-  else if ( cctrl->target_room_id != 0 )
-  {
-    room = get_room_thing_is_on(creatng);
-    if (!room_is_invalid(room))
+    struct CreatureControl *cctrl = creature_control_get_from_thing(creatng);
+    struct Room *room = room_get(cctrl->target_room_id);
+    if (room_is_invalid(room) || room->owner != creatng->owner ||
+        !room_role_matches(room->kind, RoRoF_GoldStorage) ||
+        cctrl->collided_door_subtile != 0 || cctrl->move_flags != NavRtF_Physical)
     {
-      if ( room->index == cctrl->target_room_id )
-      {
+        cctrl->blocking_door_id = 0;
+        cctrl->collided_door_subtile = 0;
+        cctrl->target_room_id = 0;
+        internal_set_thing_state(creatng, CrSt_CreatureWantsSalary);
+        return CrCkRet_Continue;
+    }
+    if (get_room_thing_is_on(creatng) == room)
+    {
         internal_set_thing_state(creatng, creatng->continue_state);
         return CrCkRet_Continue;
-      }
     }
-  }
-  return CrCkRet_Available;
+    return CrCkRet_Available;
 }
 
 char new_slab_tunneller_check_for_breaches(struct Thing *creatng)
@@ -4083,7 +3935,7 @@ short person_sulk_head_for_lair(struct Thing *creatng)
     struct Thing* lairtng = thing_get(cctrl->lairtng_idx);
     if (thing_exists(lairtng))
     {
-        if (setup_person_move_to_coord(creatng, &lairtng->mappos, NavRtF_Default) == 1) {
+        if (setup_person_move_to_coord(creatng, &lairtng->mappos, NavRtF_Physical) == 1) {
             creatng->continue_state = CrSt_PersonSulkAtLair;
             return 1;
         }
@@ -5138,21 +4990,7 @@ long process_creature_needs_to_heal_critical(struct Thing *creatng)
     return 0;
 }
 
-long creature_setup_head_for_treasure_room_door(struct Thing *creatng, struct Room *room)
-{
-    struct Coord3d pos;
-    if (find_reachable_room_position(creatng, room, NavRtF_NoOwner, RoArC_ANY, INT32_MAX, &pos) >= 0)
-    {
-        if (setup_person_move_to_position(creatng, pos.x.stl.num, pos.y.stl.num, NavRtF_NoOwner))
-        {
-            struct CreatureControl* cctrl = creature_control_get_from_thing(creatng);
-            creatng->continue_state = CrSt_CreatureTakeSalary;
-            cctrl->target_room_id = room->index;
-            return 1;
-        }
-    }
-    return 0;
-}
+
 
 long process_creature_needs_a_wage(struct Thing *creatng, const struct CreatureModelConfig *crconf)
 {
@@ -5167,7 +5005,8 @@ long process_creature_needs_a_wage(struct Thing *creatng, const struct CreatureM
         return 0;
     }
     cctrl->collided_door_subtile = 0;
-    struct Room* room = find_nearest_room_of_role_for_thing_with_used_capacity(creatng, creatng->owner, RoRoF_GoldStorage, NavRtF_Default, 1);
+    unsigned char navtype;
+    struct Room *room = get_room_for_thing_salary(creatng, &navtype);
     if (!room_is_invalid(room))
     {
         if (external_set_thing_state(creatng, CrSt_CreatureWantsSalary))
@@ -5175,36 +5014,6 @@ long process_creature_needs_a_wage(struct Thing *creatng, const struct CreatureM
             anger_apply_anger_to_creature(creatng, crconf->annoy_got_wage, AngR_NotPaid, 1);
             return 1;
         }
-        return 0;
-    }
-    room = find_any_navigable_room_for_thing_closer_than(creatng, creatng->owner, RoRoF_GoldStorage, NavRtF_Default, game.map_subtiles_x / 2 + game.map_subtiles_y / 2);
-    if (room_is_invalid(room))
-    {
-        //if we can't find an unlocked room, try a locked room, to wait in front of the door
-        room = find_nearest_room_of_role_for_thing_with_used_capacity(creatng, creatng->owner, RoRoF_GoldStorage, NavRtF_NoOwner, 1);
-    }
-    if (!room_is_invalid(room))
-    {
-        cleanup_current_thing_state(creatng);
-        if (creature_setup_head_for_treasure_room_door(creatng, room))
-        {
-            return 1;
-        }
-        ERRORLOG("State lost, could not get to treasure room door after cleaning up old state");
-        set_start_state(creatng);
-        return 0;
-    }
-    struct Dungeon* dungeon = get_players_num_dungeon(creatng->owner);
-    room = find_nearest_room_of_role_for_thing(creatng, creatng->owner, RoRoF_GoldStorage, NavRtF_NoOwner);
-    if ((dungeon->total_money_owned >= calculate_correct_creature_pay(creatng)) && !room_is_invalid(room))
-    {
-        cleanup_current_thing_state(creatng);
-        if (creature_setup_head_for_treasure_room_door(creatng, room))
-        {
-            return 1;
-        }
-        ERRORLOG("State lost, could not get to treasure room door after cleaning up old state");
-        set_start_state(creatng);
         return 0;
     }
     cctrl->paydays_owed--;

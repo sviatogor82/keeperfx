@@ -154,10 +154,33 @@ void count_gold_hoardes_in_room(struct Room *room)
     GoldAmount all_gold_amount = 0;
     int all_wealth_size = 0;
     long wealth_size_holds = game.conf.rules[room->owner].game.gold_per_hoard / get_wealth_size_types_count();
+    if (room->slabs_count == 0)
+    {
+        room->used_capacity = 0;
+        room->capacity_used_for_storage = 0;
+        return;
+    }
     GoldAmount max_hoard_size_in_room = wealth_size_holds * room->total_capacity / room->slabs_count;
-    // First, set the values to something big; this will prevent logging warnings on add/remove_gold_from_hoarde()
-    room->used_capacity = room->total_capacity;
-    room->capacity_used_for_storage = room->used_capacity * wealth_size_holds;
+    // Reconstruct actual occupancy first. The new maximum capacity may be
+    // smaller than existing hoards after a split, sale or efficiency change.
+    room->used_capacity = 0;
+    room->capacity_used_for_storage = 0;
+    unsigned long visited = 0;
+    for (long slab = room->slabs_list; slab > 0; slab = get_next_slab_number_in_room(slab))
+    {
+        if (++visited > room->slabs_count)
+        {
+            ERRORLOG("Infinite loop detected when sweeping room slabs");
+            break;
+        }
+        struct Thing *hoard = find_gold_hoarde_at(slab_subtile_center(slb_num_decode_x(slab)),
+            slab_subtile_center(slb_num_decode_y(slab)));
+        if (!thing_is_invalid(hoard) && hoard->valuable.gold_stored > 0)
+        {
+            room->capacity_used_for_storage += hoard->valuable.gold_stored;
+            room->used_capacity += get_wealth_size_of_gold_amount(hoard->valuable.gold_stored);
+        }
+    }
     unsigned long k = 0;
     long i = room->slabs_list;
     while (i > 0)
@@ -172,12 +195,15 @@ void count_gold_hoardes_in_room(struct Room *room)
             pos.x.val = gldtng->mappos.x.val;
             pos.y.val = gldtng->mappos.y.val;
             pos.z.val = gldtng->mappos.z.val;
-            long drop_amount = remove_gold_from_hoarde(gldtng, room, gldtng->valuable.gold_stored - max_hoard_size_in_room);
+            GoldAmount before = gldtng->valuable.gold_stored;
+            long drop_amount = remove_gold_from_hoarde(gldtng, room, before - max_hoard_size_in_room);
+            // A destroyed hoard slot can be reused by the dropped pile.
+            gold_amount = before - drop_amount;
             drop_gold_pile(drop_amount, &pos);
-            gold_amount = gldtng->valuable.gold_stored;
         } else
         {
-            gldtng = treasure_room_eats_gold_piles(room, slb_x, slb_y, gldtng);
+            if (max_hoard_size_in_room > 0)
+                gldtng = treasure_room_eats_gold_piles(room, slb_x, slb_y, gldtng);
             if (!thing_is_invalid(gldtng))
             {
                 gold_amount = gldtng->valuable.gold_stored;

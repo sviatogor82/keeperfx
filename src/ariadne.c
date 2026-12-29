@@ -108,8 +108,8 @@ static uint32_t long_route_block, long_route_used;
 _Static_assert(TREE_ROUTE_LEN <= LONG_ROUTE_BLOCK_WORDS, "Route must fit in an arena block");
 _Static_assert(TREE_ROUTE_LEN <= UINT16_MAX, "Route count must fit in cache index");
 _Static_assert(sizeof(long_route_cache)+sizeof(long_route_next)+sizeof(long_route_generation)+sizeof(long_route_arena) <= 128u*1024u*1024u, "Long route cache budget");
-// 1.27: short-lived failures only for physical worker routes. Exact key,
-// separate bounded table; never suppress or store failures for ordinary combat.
+// 1.33: short-lived failures for physical routes, including room access.
+// Separate bounded exact-key table; normal combat routing is unchanged.
 #define WORKER_NEGATIVE_CACHE_SIZE 4096u
 #define WORKER_NEGATIVE_CACHE_TURNS WORKER_ACCESS_RETRY_TURNS
 struct WorkerNegativeRoute { struct RouteSearchKey key; GameTurn turn; TbBool valid; };
@@ -134,7 +134,7 @@ static struct RouteCacheStats {
     uint64_t trajectory_added_points, trajectory_budget_exhausted, trajectory_wall_segments;
     uint64_t trajectory_timed_routes, trajectory_counter_ticks, trajectory_wallhug_starts;
 } route_cache_stats;
-// 1.30: shared conservative connectivity for physical worker transport.
+// 1.33: shared conservative connectivity for all physical creature routes.
 // A component includes every potentially usable cell. Ignore radius, step
 // height, occupancy, and diagonal corner clearance here: equality is NOT
 // proof of a route; inequality is a cheap proof that a route cannot exist.
@@ -148,12 +148,12 @@ struct WorkerAccessMap {
     GameTurn rebuilt;
     TbBool valid, closed;
 };
-// Separate by keeper and current ability to cross unsafe terrain. Openings
+// Separate by keeper, unsafe-terrain ability and PASS_LOCKED_DOORS. Openings
 // are merged immediately. A closure cannot split a union-find set cheaply;
 // retain the optimistic superset until a coalesced rebuild (never a false
 // negative). No saved structures, no per-worker flood fill, no timer expiry
 // for a proof on an unchanged map.
-static struct WorkerAccessMap worker_access_maps[PLAYERS_COUNT][2];
+static struct WorkerAccessMap worker_access_maps[PLAYERS_COUNT][2][2];
 static uint32_t worker_access_epoch;
 uint32_t ariadne_worker_access_epoch(void) { return worker_access_epoch; }
 
@@ -162,7 +162,8 @@ static void worker_access_reset(void)
     ++worker_access_epoch;
     for (unsigned p = 0; p < PLAYERS_COUNT; ++p)
         for (unsigned unsafe = 0; unsafe < 2; ++unsafe)
-            worker_access_maps[p][unsafe].valid = false;
+            for (unsigned passdoors = 0; passdoors < 2; ++passdoors)
+                worker_access_maps[p][unsafe][passdoors].valid = false;
 }
 
 static uint32_t worker_access_root(uint32_t *parent, uint32_t id)
@@ -198,15 +199,15 @@ static uint32_t worker_access_door_mask(NavColour colour, long x, long y)
     return 1u << door->owner;
 }
 
-static TbBool worker_access_open(NavColour colour, uint32_t door_mask, uint32_t allies, TbBool unsafe)
+static TbBool worker_access_open(NavColour colour, uint32_t door_mask, uint32_t allies, TbBool unsafe, TbBool passdoors)
 {
     if (colour == NAV_COL_UNSET) return true;
-    if (colour & NAVMAP_PHYSICAL_DOOR) return (door_mask & allies) != 0;
+    if (colour & NAVMAP_PHYSICAL_DOOR) return passdoors || (door_mask & allies) != 0;
     if ((colour & NAVMAP_FLOORHEIGHT_MASK) == NAVMAP_FLOORHEIGHT_MAX) return false;
     return unsafe || !(colour & NAVMAP_UNSAFE_SURFACE);
 }
 
-static void worker_access_build(struct WorkerAccessMap *m, uint32_t allies, TbBool unsafe)
+static void worker_access_build(struct WorkerAccessMap *m, uint32_t allies, TbBool unsafe, TbBool passdoors)
 {
     const int32_t w = game.navigation_map_size_x, h = game.navigation_map_size_y;
     m->width = w; m->height = h; m->allies = allies;
@@ -214,7 +215,7 @@ static void worker_access_build(struct WorkerAccessMap *m, uint32_t allies, TbBo
     for (int32_t y = 0; y < h; ++y) {
         for (int32_t x = 0; x < w; ++x) {
             NavColour colour = get_navigation_map(x, y);
-            if (!worker_access_open(colour, worker_access_door_mask(colour,x,y), allies,unsafe)) continue;
+            if (!worker_access_open(colour, worker_access_door_mask(colour,x,y), allies,unsafe,passdoors)) continue;
             uint32_t id = (uint32_t)y*w+x+1;
             m->parent[id-1] = id;
             // Four already visited neighbours implement undirected 8-connectivity.
@@ -238,11 +239,12 @@ static void worker_access_update_cell(long x, long y, NavColour colour)
 {
     if (x < 0 || y < 0) return;
     uint32_t door_mask = worker_access_door_mask(colour,x,y);
-    for (unsigned p=0; p<PLAYERS_COUNT; ++p) for (unsigned unsafe=0; unsafe<2; ++unsafe) {
-        struct WorkerAccessMap *m = &worker_access_maps[p][unsafe];
+    for (unsigned p=0; p<PLAYERS_COUNT; ++p) for (unsigned unsafe=0; unsafe<2; ++unsafe)
+    for (unsigned passdoors=0; passdoors<2; ++passdoors) {
+        struct WorkerAccessMap *m = &worker_access_maps[p][unsafe][passdoors];
         if (!m->valid || x >= m->width || y >= m->height) continue;
         uint32_t id = (uint32_t)y*m->width+x+1;
-        TbBool open = worker_access_open(colour,door_mask,m->allies,unsafe);
+        TbBool open = worker_access_open(colour,door_mask,m->allies,unsafe,passdoors);
         if (!open) {
             if (m->parent[id-1] && !m->closed) {
                 m->closed = true;
@@ -271,7 +273,7 @@ static uint32_t worker_access_cell_id(int32_t w, int32_t h, const struct Coord3d
 struct WorkerAccessQuery ariadne_worker_access_query(const struct Thing *thing, const struct Coord3d *src)
 {
     struct WorkerAccessQuery q = {0};
-    if (!nav_map_initialised || !thing_is_creature_digger(thing) ||
+    if (!nav_map_initialised || !thing_is_creature(thing) ||
         thing->owner >= PLAYERS_COUNT) return q;
     const int32_t w = game.navigation_map_size_x, h = game.navigation_map_size_y;
     if (w <= 0 || h <= 0 || w > MAX_SUBTILES_X || h > MAX_SUBTILES_Y) return q;
@@ -284,11 +286,12 @@ struct WorkerAccessQuery ariadne_worker_access_query(const struct Thing *thing, 
     uint32_t allies = 0;
     for (PlayerNumber p=0; p<PLAYERS_COUNT; ++p)
         if (players_are_mutual_allies(p,thing->owner)) allies |= 1u << p;
-    struct WorkerAccessMap *m = &worker_access_maps[thing->owner][unsafe != 0];
+    TbBool passdoors = creature_stats_get_from_thing(thing)->can_go_locked_doors;
+    struct WorkerAccessMap *m = &worker_access_maps[thing->owner][unsafe != 0][passdoors != 0];
     GameTurn now = get_gameturn();
     if (!m->valid || m->width != w || m->height != h || m->allies != allies || now < m->rebuilt ||
         (m->closed && now-m->rebuilt >= WORKER_ACCESS_REBUILD_TURNS))
-        worker_access_build(m,allies,unsafe);
+        worker_access_build(m,allies,unsafe,passdoors);
     // Endpoints in a solid/unknown cell are not a proof of disconnection;
     // defer those exceptional positions to the real navigation engine.
     if (!m->parent[id-1]) return q;
@@ -666,7 +669,9 @@ static TbBool physical_triangle_door_allowed(long tri_id)
     MapSubtlCoord x = (a->x + b->x + c->x) / 3;
     MapSubtlCoord y = (a->y + b->y + c->y) / 3;
     struct Thing *door = get_door_for_position(x, y);
-    return !thing_is_invalid(door) && door_will_open_for_thing(door, physical_route_creature);
+    return !thing_is_invalid(door) &&
+        (creature_stats_get_from_thing(physical_route_creature)->can_go_locked_doors ||
+         door_will_open_for_thing(door, physical_route_creature));
 }
 
 static long navigation_rule_for_triangles(long from, long to)
@@ -2290,7 +2295,9 @@ static long cached_triangle_search(long from, long to, int32_t *route, int32_t *
         (uint32_t)(tree_Ax8 >> 8), (uint32_t)(tree_Ay8 >> 8),
         (uint32_t)(owner_player_navigating + 1) | ((uint32_t)radius << 8) |
         ((uint32_t)(nav_thing_can_travel_over_lava != 0) << 12) |
-        ((uint32_t)(physical_route_creature != NULL) << 13) | ((uint32_t)(backward != 0) << 14), allies};
+        ((uint32_t)(physical_route_creature != NULL) << 13) | ((uint32_t)(backward != 0) << 14) |
+        ((uint32_t)(physical_route_creature != NULL &&
+            creature_stats_get_from_thing(physical_route_creature)->can_go_locked_doors) << 16), allies};
     // Centroid A* depends on triangle IDs, not the exact starting subtile.
     // Never use this relaxed key for the original greedy search.
     if (quality) { key.sx=0; key.sy=0; key.mode |= 1u<<15; }
@@ -2326,7 +2333,7 @@ static long cached_triangle_search(long from, long to, int32_t *route, int32_t *
     if (cached_long >= 0) return cached_long;
     struct WorkerNegativeRoute *negative = NULL;
     // A bounded quality search failing is not a proof of unreachability.
-    if (!quality && physical_route_creature != NULL && thing_is_creature_digger(physical_route_creature))
+    if (!quality && physical_route_creature != NULL)
     {
         negative = &worker_negative_cache[bucket % WORKER_NEGATIVE_CACHE_SIZE];
         GameTurn now = get_gameturn();
@@ -3772,6 +3779,8 @@ AriadneReturn ariadne_prepare_creature_route_target_reached(const struct Thing *
 AriadneReturn ariadne_prepare_creature_route_to_target_f(const struct Thing *thing, struct Ariadne *arid,
     const struct Coord3d *srcpos, const struct Coord3d *dstpos, long speed, AriadneRouteFlags flags, const char *func_name)
 {
+    if ((flags & AridRtF_Physical) &&
+        ariadne_worker_route_disconnected(thing,srcpos,dstpos)) return AridRet_Failed;
     struct Path path;
     long nav_sizexy;
     NAVIDBG(18,"%s: The %s index %d from %3d,%3d to %3d,%3d", func_name, thing_model_name(thing), (int)thing->index,
@@ -3853,6 +3862,8 @@ AriadneReturn ariadne_prepare_creature_route_to_target_f(const struct Thing *thi
 long ariadne_count_waypoints_on_creature_route_to_target_f(const struct Thing *thing,
     const struct Coord3d *srcpos, const struct Coord3d *dstpos, AriadneRouteFlags flags, const char *func_name)
 {
+    if ((flags & AridRtF_Physical) &&
+        ariadne_worker_route_disconnected(thing,srcpos,dstpos)) return 0;
     struct Path path;
     long nav_sizexy;
     NAVIDBG(18,"%s: The %s index %d from %3d,%3d to %3d,%3d", func_name, thing_model_name(thing), (int)thing->index,
@@ -3907,7 +3918,7 @@ static long measured_route_length(const struct Path *path, const struct Coord3d 
 long ariadne_creature_route_length_f(const struct Thing *thing, const struct Coord3d *srcpos,
     const struct Coord3d *dstpos, AriadneRouteFlags flags, const char *func_name)
 {
-    if ((flags & AridRtF_Physical) && thing_is_creature_digger(thing) &&
+    if ((flags & AridRtF_Physical) &&
         ariadne_worker_route_disconnected(thing,srcpos,dstpos)) return -1;
     struct Path path;
     memset(&path, 0, sizeof(path));

@@ -36,6 +36,8 @@
 #include "thing_stats.h"
 #include "thing_physics.h"
 #include "dungeon_data.h"
+#include "room_data.h"
+#include "config_terrain.h"
 #include "ariadne.h"
 #include "game_legacy.h"
 #include "player_data.h"
@@ -706,6 +708,22 @@ short move_to_position(struct Thing *creatng)
     TRACE_THING(creatng);
     struct CreatureControl* cctrl = creature_control_get_from_thing(creatng);
     if (worker_recheck_delivery(creatng, false)) return CrStRet_Modified;
+    // Do not continue a stale salary route from a save or a room mutation.
+    if (creatng->continue_state == CrSt_CreatureTakeSalary)
+    {
+        struct Room *room = room_get(cctrl->target_room_id);
+        if (cctrl->move_flags != NavRtF_Physical || room_is_invalid(room) ||
+            room->owner != creatng->owner || !room_role_matches(room->kind, RoRoF_GoldStorage) ||
+            get_room_at_pos(&cctrl->moveto_pos) != room ||
+            ariadne_worker_route_disconnected(creatng, &creatng->mappos, &cctrl->moveto_pos))
+        {
+            cctrl->target_room_id = 0;
+            cctrl->collided_door_subtile = 0;
+            cctrl->blocking_door_id = 0;
+            internal_set_thing_state(creatng, CrSt_CreatureWantsSalary);
+            return CrStRet_Modified;
+        }
+    }
     long speed = get_creature_speed(creatng);
     SYNCDBG(18,"Starting to move %s index %d into (%d,%d)",thing_model_name(creatng),(int)creatng->index,(int)cctrl->moveto_pos.x.stl.num,(int)cctrl->moveto_pos.y.stl.num);
     // Try teleporting the creature

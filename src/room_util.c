@@ -516,6 +516,13 @@ TbBool check_and_asimilate_thing_by_room(struct Thing *thing)
 
 EventIndex update_cannot_find_room_of_role_wth_spare_capacity_event(PlayerNumber plyr_idx, struct Thing *creatng, RoomRole rrole)
 {
+    // 1.33: a worker unable to deposit gold is normal gameplay, including
+    // disconnected territories, no local space, and no treasury. Never spam
+    // human players with these alerts. Preserve computer keeper room events.
+    const struct PlayerInfo *player = get_player(plyr_idx);
+    if (rrole == RoRoF_GoldStorage && thing_is_creature_digger(creatng) &&
+        player_exists(player) && (player->allocflags & PlaF_CompCtrl) == 0)
+        return 0;
     EventIndex evidx = 0;
     if (player_has_room_of_role(plyr_idx, rrole))
     {

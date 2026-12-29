@@ -117,7 +117,7 @@ TbBool creature_move_to_home_lair(struct Thing *creatng)
     if (!thing_exists(lairtng)) {
         return false;
     }
-    return setup_person_move_to_coord(creatng, &lairtng->mappos, NavRtF_Default);
+    return setup_person_move_to_coord(creatng, &lairtng->mappos, NavRtF_Physical);
 
 }
 
@@ -354,7 +354,7 @@ TbBool setup_head_for_random_unused_lair_subtile(struct Thing *creatng, struct R
             struct Thing* lairtng = find_creature_lair_totem_at_subtile(slab_subtile(slb_x, ssub_x), slab_subtile(slb_y, ssub_y), 0);
             if (thing_is_invalid(lairtng))
             {
-                if (setup_person_move_to_position(creatng, slab_subtile(slb_x, ssub_x), slab_subtile(slb_y, ssub_y), NavRtF_Default)) {
+                if (setup_person_move_to_position(creatng, slab_subtile(slb_x, ssub_x), slab_subtile(slb_y, ssub_y), NavRtF_Physical)) {
                     if (n > 0) {
                         WARNDBG(2,"More than one lair totem will be placed on a %s index %d slab %d,%d",room_code_name(room->kind),(int)room->index,(int)slb_x,(int)slb_y);
                     }

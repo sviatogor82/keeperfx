@@ -599,19 +599,24 @@ TbBool process_job_stress_and_going_postal(struct Thing *creatng)
             }
         }
     }
-    if (creature_will_reject_job(creatng, cctrl->job_assigned))
+    // job_assigned is a persistent preference, not the current room job.
+    // Unknown/transitional states must not be validated against a stale preference.
+    CreatureJob job = get_job_for_creature_state(get_creature_state_besides_interruptions(creatng));
+    if (job == Job_NULL || !room_role_matches(room->kind, get_room_role_for_job(job)))
+        return false;
+    if (creature_will_reject_job(creatng, job))
     {
-        state_cleanup_in_room(creatng);
+        set_start_state(creatng);
         return true;
     }
 
-    struct CreatureJobConfig* jobcfg = get_config_for_job(cctrl->job_assigned);
+    struct CreatureJobConfig* jobcfg = get_config_for_job(job);
     if (creature_job_player_check_func_list[jobcfg->func_plyr_check_idx] != NULL)
     {
-        if (!creature_job_player_check_func_list[jobcfg->func_plyr_check_idx](creatng, creatng->owner, cctrl->job_assigned))
+        if (!creature_job_player_check_func_list[jobcfg->func_plyr_check_idx](creatng, creatng->owner, job))
         {
-            SYNCDBG(13, "Creature %s index %d owner %d can no longer do job %s; check callback failed", thing_model_name(creatng), (int)creatng->index, (int)creatng->owner, creature_job_code_name(cctrl->job_assigned));
-            state_cleanup_in_room(creatng);
+            SYNCDBG(13, "Creature %s index %d owner %d can no longer do job %s; check callback failed", thing_model_name(creatng), (int)creatng->index, (int)creatng->owner, creature_job_code_name(job));
+            set_start_state(creatng);
             return true;
         }
     }
