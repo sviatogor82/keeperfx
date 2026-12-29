@@ -31,6 +31,10 @@
 #include "thing_navigate.h"
 #include "thing_stats.h"
 #include "thing_objects.h"
+#include "thing_physics.h"
+#include "map_blocks.h"
+#include "config_terrain.h"
+#include "slab_data.h"
 #include "player_instances.h"
 #include "game_legacy.h"
 #include "post_inc.h"
@@ -141,6 +145,36 @@ TbBool can_add_ranged_combat_attacker(const struct Thing *victim)
     return (vicctrl->opponents_ranged_count < COMBAT_RANGED_OPPONENTS_LIMIT);
 }
 
+// Retreat within the currently reachable area when the heart and lair are
+// inaccessible. Prefer nearby owned ground; the exact physical router has
+// the final word. No global random search or route through a locked door.
+static TbBool find_local_flee_position(struct Thing *thing, struct Coord3d *pos)
+{
+    static const int offsets[8][2] = {{1,0},{0,1},{-1,0},{0,-1},{1,1},{-1,1},{-1,-1},{1,-1}};
+    const long radius = thing_nav_sizexy(thing) / 2;
+    const long sx = thing->mappos.x.stl.num, sy = thing->mappos.y.stl.num;
+    for (int d = 8; d >= 2; d -= 2)
+    {
+        for (int i = 0; i < 8; ++i)
+        {
+            MapSubtlCoord x = sx + d * offsets[i][0], y = sy + d * offsets[i][1];
+            if (x < 0 || y < 0 || x >= game.map_subtiles_x || y >= game.map_subtiles_y) continue;
+            struct Map *blk = get_map_block_at(x,y);
+            if (map_block_invalid(blk) || (blk->flags & (SlbAtFlg_Blocking | SlbAtFlg_IsDoor)) ||
+                terrain_toxic_for_creature_at_position(thing,x,y)) continue;
+            struct SlabMap *slb = get_slabmap_for_subtile(x,y);
+            if (slabmap_block_invalid(slb) || slabmap_owner(slb) != thing->owner) continue;
+            struct Coord3d p = thing->mappos;
+            p.x.val = subtile_coord_center(x); p.y.val = subtile_coord_center(y);
+            p.z.val = get_thing_height_at_with_radius(thing,&p,radius);
+            if (thing_in_wall_at_with_radius(thing,&p,radius) || thing_in_wall_at(thing,&p)) continue;
+            if (creature_route_length(thing,&thing->mappos,&p,NavRtF_Physical) < 0) continue;
+            *pos = p; return true;
+        }
+    }
+    return false;
+}
+
 long get_flee_position(struct Thing *creatng, struct Coord3d *pos)
 {
     struct CreatureControl* cctrl = creature_control_get_from_thing(creatng);
@@ -178,7 +212,7 @@ long get_flee_position(struct Thing *creatng, struct Coord3d *pos)
     }
     // Other creatures can flee to heart or their lair
     struct Thing* lairtng = thing_get(cctrl->lairtng_idx);
-    if ( (!thing_is_invalid(lairtng)) && (creature_can_navigate_to_with_storage(creatng, &lairtng->mappos, NavRtF_Default)) )
+    if ( (!thing_is_invalid(lairtng)) && (creature_can_navigate_to_with_storage(creatng, &lairtng->mappos, NavRtF_Physical)) )
     {
         TRACE_THING(lairtng);
         pos->x.val = lairtng->mappos.x.val;
@@ -186,7 +220,9 @@ long get_flee_position(struct Thing *creatng, struct Coord3d *pos)
         pos->z.val = lairtng->mappos.z.val;
     }
     else
-    if (creature_can_get_to_dungeon_heart(creatng, creatng->owner))
+    if (is_hero_thing(creatng) ? creature_can_get_to_dungeon_heart(creatng,creatng->owner) :
+        (thing_exists(get_player_soul_container(creatng->owner)) &&
+         creature_route_length(creatng,&creatng->mappos,&get_player_soul_container(creatng->owner)->mappos,NavRtF_Physical) >= 0))
     {
         struct Thing* heartng = get_player_soul_container(creatng->owner);
         TRACE_THING(heartng);
@@ -202,11 +238,11 @@ long get_flee_position(struct Thing *creatng, struct Coord3d *pos)
             {
                 SYNCDBG(8,"The %s index %d has no dungeon heart or lair to flee to", thing_model_name(creatng), (int)creatng->index);
             }
+            if (!is_hero_thing(creatng) && find_local_flee_position(creatng, pos)) return 1;
+            *pos = creatng->mappos;
             return 0;
         }
-        pos->x.stl.pos = creatng->mappos.x.stl.pos;
-        pos->y.stl.pos = creatng->mappos.y.stl.pos;
-        pos->z.stl.pos = creatng->mappos.z.stl.pos;
+        *pos = creatng->mappos;
     }
     return 1;
 }
@@ -224,9 +260,7 @@ TbBool setup_combat_flee_position(struct Thing *thing)
         {
             SYNCDBG(8,"Couldn't get a flee position for %s index %d", thing_model_name(thing), (int)thing->index);
         }
-        cctrl->flee_pos.x.stl.pos = thing->mappos.x.stl.pos;
-        cctrl->flee_pos.y.stl.pos = thing->mappos.y.stl.pos;
-        cctrl->flee_pos.z.stl.pos = thing->mappos.z.stl.pos;
+        cctrl->flee_pos = thing->mappos;
         return false;
     }
     return true;

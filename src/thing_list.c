@@ -731,6 +731,7 @@ long in_action_point_thing_filter_is_of_class_and_model_and_owned_by(const struc
  */
 long anywhere_thing_filter_is_food_available_to_eat_and_owned_by(const struct Thing *thing, MaxTngFilterParam param, long maximizer)
 {
+    if (is_thing_directly_controlled(thing) || is_thing_passenger_controlled(thing) || thing_is_picked_up(thing)) return -1;
     if (thing->class_id == TCls_Object)
     {
         if (object_is_mature_food(thing))

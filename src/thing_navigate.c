@@ -27,6 +27,8 @@
 #include "creature_instances.h"
 #include "creature_states.h"
 #include "creature_states_spdig.h"
+#include "creature_states_gardn.h"
+#include "creature_states_combt.h"
 #include "creature_states_mood.h"
 #include "config_creature.h"
 #include "config_crtrstates.h"
@@ -708,6 +710,34 @@ short move_to_position(struct Thing *creatng)
     TRACE_THING(creatng);
     struct CreatureControl* cctrl = creature_control_get_from_thing(creatng);
     if (worker_recheck_delivery(creatng, false)) return CrStRet_Modified;
+    if (creatng->continue_state == CrSt_CreatureCombatFlee && creature_flee_recovery_check(creatng,NULL))
+        return CrStRet_Modified;
+    if (creatng->continue_state == CrSt_CreatureEatingAtGarden && !creature_food_target_valid(creatng))
+    {
+        set_start_state(creatng);
+        return CrStRet_Modified;
+    }
+    // Validate only a physical job assignment with an explicit room target.
+    // A split/merge can legitimately change its ID: use the actual destination.
+    if ((cctrl->move_flags & NavRtF_Physical) && cctrl->target_room_id != 0 &&
+        creatng->continue_state != CrSt_CreatureTakeSalary)
+    {
+        CreatureJob job = get_job_for_creature_state(creatng->continue_state);
+        RoomRole role = job != Job_NULL ? get_room_role_for_job(job) : RoRoF_None;
+        if (role != RoRoF_None && get_arrive_at_state_for_job(job) == creatng->continue_state)
+        {
+            struct Room *room = get_room_at_pos(&cctrl->moveto_pos);
+            if (!room_initially_valid_as_type_for_thing(room,role,creatng) ||
+                (((get_gameturn() + creatng->index) & 7) == 0 &&
+                 ariadne_worker_route_disconnected(creatng,&creatng->mappos,&cctrl->moveto_pos)))
+            {
+                cctrl->target_room_id = 0;
+                set_start_state(creatng);
+                return CrStRet_Modified;
+            }
+            cctrl->target_room_id = room->index;
+        }
+    }
     // Do not continue a stale salary route from a save or a room mutation.
     if (creatng->continue_state == CrSt_CreatureTakeSalary)
     {

@@ -133,7 +133,7 @@ void person_search_for_food_again(struct Thing *creatng, struct Room *room)
             MapSubtlCoord x = slab_subtile(slb_x, n % 3);
             MapSubtlCoord y = slab_subtile(slb_y, n / 3);
             struct Thing* thing = get_food_at_subtile_available_to_eat_and_owned_by(x, y, -1);
-            if (!thing_is_invalid(thing))
+            if (!thing_is_invalid(thing) && thing_can_be_eaten(thing))
             {
                 long dist = get_chessboard_distance(&creatng->mappos, &thing->mappos);
                 if (near_food_dist > dist)
@@ -188,10 +188,10 @@ void person_search_for_food_again(struct Thing *creatng, struct Room *room)
         return;
     }
     if (!setup_person_move_close_to_position(creatng,
-           near_food_tng->mappos.x.stl.num, near_food_tng->mappos.y.stl.num, NavRtF_Default))
+           near_food_tng->mappos.x.stl.num, near_food_tng->mappos.y.stl.num, NavRtF_Physical))
     {
-        ERRORLOG("Cannot get near to food");
-        person_eat_food(creatng, near_food_tng, room);
+        // A missing physical route is not permission to eat remotely.
+        set_start_state(creatng);
         return;
     }
     struct CreatureControl *cctrl;
@@ -207,6 +207,7 @@ void person_search_for_food_again(struct Thing *creatng, struct Room *room)
     creatng->continue_state = CrSt_CreatureEatingAtGarden;
     cctrl = creature_control_get_from_thing(creatng);
     cctrl->eating.foodtng_idx = near_food_tng->index;
+    cctrl->eating.foodtng_creation = near_food_tng->creation_turn;
 }
 
 short creature_arrived_at_garden(struct Thing *thing)
@@ -237,29 +238,39 @@ short creature_eat(struct Thing *thing)
     return 1;
 }
 
+// A ThingIndex can be reused for a chicken, shot or any other object.
+// A stale target is a normal cancellation, never an eating action.
+TbBool creature_food_target_valid(struct Thing *creatng)
+{
+    struct CreatureControl *cctrl = creature_control_get_from_thing(creatng);
+    struct Thing *food = thing_get(cctrl->eating.foodtng_idx);
+    if (!thing_exists(food) || food->creation_turn != cctrl->eating.foodtng_creation ||
+        !thing_can_be_eaten(food) || (thing_is_creature(food) && food->health <= 0))
+        return false;
+    struct Room *room = get_room_thing_is_on(food);
+    return room_initially_valid_as_type_for_thing(room, get_room_role_for_job(Job_TAKE_FEED), creatng);
+}
+
 short creature_eating_at_garden(struct Thing *creatng)
 {
-    struct CreatureControl* cctrl = creature_control_get_from_thing(creatng);
-    struct Thing* foodtng = thing_get(cctrl->eating.foodtng_idx);
-    if (!thing_exists(foodtng)) {
-        set_start_state(creatng);
-        return 0;
-    }
-    struct Room* room = INVALID_ROOM;
-    room = get_room_thing_is_on(foodtng);
-    if (room_is_invalid(room) || (!room_role_matches(room->kind,get_room_role_for_job(Job_TAKE_FEED)))) {
-        set_start_state(creatng);
-        return 0;
-    }
-    if (!thing_can_be_eaten(foodtng))
+    struct CreatureControl *cctrl = creature_control_get_from_thing(creatng);
+    if (!creature_food_target_valid(creatng))
     {
-        WARNLOG("Tried to eat %s index %d which cannot be eaten now but is in %s",
-            thing_model_name(foodtng),(int)foodtng->index,room_role_code_name(get_room_role_for_job(Job_TAKE_FEED)));
+        cctrl->eating.foodtng_idx = 0;
+        cctrl->eating.foodtng_creation = 0;
         set_start_state(creatng);
         return 0;
     }
-    person_eat_food(creatng, foodtng, room);
+    struct Thing *food = thing_get(cctrl->eating.foodtng_idx);
+    struct Room *room = get_room_thing_is_on(food);
+    if (get_chessboard_distance(&creatng->mappos,&food->mappos) > COORD_PER_STL*2)
+    {
+        set_start_state(creatng);
+        return 0;
+    }
     cctrl->eating.foodtng_idx = 0;
+    cctrl->eating.foodtng_creation = 0;
+    person_eat_food(creatng, food, room);
     return 1;
 }
 

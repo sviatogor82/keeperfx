@@ -629,8 +629,11 @@ void update_room_total_capacity(struct Room *room)
  * @param room
  * @note was named count_room_slabs()
  */
+static uint32_t room_membership_revision;
+
 void recount_and_reassociate_room_slabs(struct Room *room)
 {
+    ++room_membership_revision;
     long n = 0;
     unsigned long k = 0;
     long i = room->slabs_list;
@@ -832,6 +835,7 @@ TbBool remove_room_from_players_list(struct Room *room, PlayerNumber plyr_idx)
 
 void add_slab_to_room_tiles_list(struct Room *room, MapSlabCoord slb_x, MapSlabCoord slb_y)
 {
+    ++room_membership_revision;
     SlabCodedCoords slb_num = get_slab_number(slb_x, slb_y);
     if (room->slabs_list == 0) {
         room->slabs_list = slb_num;
@@ -856,6 +860,7 @@ void add_slab_to_room_tiles_list(struct Room *room, MapSlabCoord slb_x, MapSlabC
  */
 TbBool add_slab_list_to_room_tiles_list(struct Room *room, SlabCodedCoords slb_num)
 {
+    ++room_membership_revision;
     if (room->slabs_list == 0) {
         room->slabs_list = slb_num;
     } else {
@@ -887,6 +892,7 @@ TbBool add_slab_list_to_room_tiles_list(struct Room *room, SlabCodedCoords slb_n
 
 void remove_slab_from_room_tiles_list(struct Room *room, MapSlabCoord slb_x, MapSlabCoord slb_y)
 {
+    ++room_membership_revision;
     SlabCodedCoords slb_num = get_slab_number(slb_x, slb_y);
 
     struct SlabMap* rmslb = get_slabmap_direct(slb_num);
@@ -2067,6 +2073,7 @@ static TbBool room_route_find_representative(const struct Thing *thing, const st
         for (int dy = 0; dy < 3; dy++)
         for (int dx = 0; dx < 3; dx++)
         {
+            if (point_kind == WorkerRoomPoint_Gold && (dx != 1 || dy != 1)) continue;
             struct Coord3d p;
             p.x.val = subtile_coord_center(slab_subtile(sx, dx));
             p.y.val = subtile_coord_center(slab_subtile(sy, dy));
@@ -2105,6 +2112,7 @@ static long room_route_find_alternative(const struct Thing *thing, const struct 
         for (int dy = 0; dy < 3; dy++)
         for (int dx = 0; dx < 3; dx++)
         {
+            if (point_kind == WorkerRoomPoint_Gold && (dx != 1 || dy != 1)) continue;
             struct Coord3d p;
             p.x.val = subtile_coord_center(slab_subtile(sx, dx));
             p.y.val = subtile_coord_center(slab_subtile(sy, dy));
@@ -2144,10 +2152,60 @@ static long room_route_find_alternative(const struct Thing *thing, const struct 
     return -1;
 }
 
+// Cache only a conservative proof about room membership, not a physical
+// path. If even one geometrically possible cell is connected or unknown,
+// defer to the existing full representative/alternative search.
+#define ROOM_ACCESS_CACHE_COUNT 32768u
+struct RoomAccessCacheEntry {
+    const uint32_t *parent;
+    uint32_t component, generation, nav_revision, membership;
+    RoomIndex room;
+    SlabCodedCoords first, tail;
+    unsigned short slabs;
+    TbBool disconnected;
+};
+static struct RoomAccessCacheEntry room_access_cache[ROOM_ACCESS_CACHE_COUNT];
+
+static TbBool room_access_definitely_disconnected(const struct Room *room, const struct WorkerAccessQuery *access)
+{
+    if (!access->parent) return false;
+    uint32_t nav_revision = ariadne_route_query_revision();
+    uint32_t hash = (uint32_t)room->index*2654435761u ^ access->source*2246822519u ^ access->generation*3266489917u;
+    struct RoomAccessCacheEntry *e = &room_access_cache[hash & (ROOM_ACCESS_CACHE_COUNT-1)];
+    if (e->parent == access->parent && e->component == access->source && e->generation == access->generation &&
+        e->nav_revision == nav_revision && e->membership == room_membership_revision &&
+        e->room == room->index && e->first == room->slabs_list && e->tail == room->slabs_list_tail && e->slabs == room->slabs_count)
+        return e->disconnected;
+    TbBool disconnected = true, has_point = false;
+    unsigned long slab = room->slabs_list, visited = 0;
+    while (slab != 0 && visited++ < room->slabs_count && disconnected)
+    {
+        MapSlabCoord sx = slb_num_decode_x(slab), sy = slb_num_decode_y(slab);
+        slab = get_next_slab_number_in_room(slab);
+        for (int dy = 0; dy < STL_PER_SLB && disconnected; ++dy)
+        for (int dx = 0; dx < STL_PER_SLB && disconnected; ++dx)
+        {
+            MapSubtlCoord x = slab_subtile(sx,dx), y = slab_subtile(sy,dy);
+            struct Map *blk = get_map_block_at(x,y);
+            // Same coarse rejection as room_route_point_valid; no radius,
+            // storage or creature-specific restriction is assumed here.
+            if ((blk->flags & (SlbAtFlg_Blocking | SlbAtFlg_IsDoor)) || get_navigation_map_floor_height(x,y) >= 4) continue;
+            has_point = true;
+            struct Coord3d p = {0};
+            p.x.val = subtile_coord_center(x); p.y.val = subtile_coord_center(y);
+            if (!ariadne_worker_access_disconnected(access,&p)) disconnected = false;
+        }
+    }
+    if (!has_point || (disconnected && (slab != 0 || visited != room->slabs_count))) disconnected = false; // no proof
+    *e = (struct RoomAccessCacheEntry){access->parent,access->source,access->generation,nav_revision,room_membership_revision,
+        room->index,room->slabs_list,room->slabs_list_tail,room->slabs_count,disconnected};
+    return disconnected;
+}
+
 static long room_route_query(const struct Thing *thing, const struct Room *room,
     const struct Coord3d *src, unsigned char nav_flags, unsigned char room_area, long max_distance, struct Coord3d *pos, TbBool first_valid, unsigned char point_kind)
 {
-    if (room_is_invalid(room) || !thing_is_creature(thing) || max_distance <= 0) return -1;
+    if (!room_exists(room) || !thing_is_creature(thing) || max_distance <= 0) return -1;
     if (room->slabs_count == 0)
     {
         ERRORLOG("Number of slabs for %s index %d is zero", room_code_name(room->kind), (int)room->index);
@@ -2157,6 +2215,7 @@ static long room_route_query(const struct Thing *thing, const struct Room *room,
     long radius = thing_nav_sizexy(thing) / 2;
     struct WorkerAccessQuery access = {0};
     if (nav_flags & NavRtF_Physical) access = ariadne_worker_access_query(thing,src);
+    if (room_access_definitely_disconnected(room,&access)) return -1;
     struct Coord3d candidate;
     if (!room_route_find_representative(thing, room, src, room_area, max_distance, radius, first_valid, point_kind, &access, &candidate))
         return -1;
@@ -2190,7 +2249,7 @@ long find_worker_delivery_position(const struct Thing *thing, const struct Room 
 long find_random_worker_delivery_position(const struct Thing *thing, const struct Room *room,
     const struct Coord3d *src, unsigned char point_kind, struct Coord3d *pos)
 {
-    if (room_is_invalid(room) || room->slabs_count == 0) return -1;
+    if (!room_exists(room) || room->slabs_count == 0) return -1;
     unsigned long slab = room->slabs_list;
     unsigned long start = THING_RANDOM(thing, room->slabs_count);
     for (unsigned long i = 0; i < start && slab != 0; i++)
@@ -2198,6 +2257,7 @@ long find_random_worker_delivery_position(const struct Thing *thing, const struc
     if (slab == 0) { ERRORLOG("Invalid slab list for worker delivery"); return -1; }
     long radius = thing_nav_sizexy(thing) / 2;
     struct WorkerAccessQuery access = ariadne_worker_access_query(thing,src);
+    if (room_access_definitely_disconnected(room,&access)) return -1;
     unsigned int route_probes = 0;
     for (unsigned long visited = 0; visited < room->slabs_count; visited++)
     {
@@ -2879,6 +2939,7 @@ struct Room * find_random_room_of_role_for_thing_with_spare_room_item_capacity(s
 
 void delete_room_slab_when_no_free_room_structures(MapCoord slb_x, MapCoord slb_y, unsigned char gnd_slab)
 {
+    ++room_membership_revision;
     SYNCDBG(8,"Starting");
 
     struct Room *room;
@@ -2953,140 +3014,39 @@ void delete_room_slab_when_no_free_room_structures(MapCoord slb_x, MapCoord slb_
 
 TbBool find_random_valid_position_for_thing_in_room_avoiding_object_excluding_room_slab(struct Thing *thing, struct Room *room, struct Coord3d *pos, long slbnum)
 {
-    int nav_sizexy = subtile_coord(thing_nav_block_sizexy(thing), 0);
-    if (room_is_invalid(room) || (room->slabs_count <= 0)) {
-        ERRORLOG("Invalid room or number of slabs is zero");
-        return false;
-    }
-    struct RoomConfigStats* roomst = get_room_kind_stats(room->kind);
-    long selected = THING_RANDOM(thing, room->slabs_count);
-    unsigned long n = 0;
-    long i = room->slabs_list;
-    // Get the selected index
-    while (i != 0)
+    if (!room_exists(room) || room->slabs_count == 0) return false;
+    const struct RoomConfigStats *roomst = get_room_kind_stats(room->kind);
+    const long radius = thing_is_creature(thing) ? thing_nav_sizexy(thing)/2 : thing->clipbox_size_xy/2;
+    long slab = room->slabs_list;
+    unsigned long selected = THING_RANDOM(thing,room->slabs_count);
+    for (unsigned long j=0; j<selected && slab!=0; ++j)
+        slab = get_next_slab_number_in_room(slab);
+    if (slab == 0) return false;
+    const long first = slab;
+    // Walk the actual list, including the excluded slab in the traversal
+    // count. Every allowed slab and all nine subtiles are visited once.
+    for (unsigned long j=0; j<room->slabs_count; ++j)
     {
-        // Per room tile code
-        if (n >= selected)
+        if (slab != slbnum)
         {
-            break;
+            MapSubtlCoord sx = slab_subtile(slb_num_decode_x(slab),0);
+            MapSubtlCoord sy = slab_subtile(slb_num_decode_y(slab),0);
+            unsigned start = THING_RANDOM(thing,9);
+            for (unsigned k=0; k<9; ++k)
+            {
+                unsigned at = (start+k)%9;
+                MapSubtlCoord x = sx+at%3, y = sy+at/3;
+                if (roomst->storage_height >= 0 && get_floor_filled_subtiles_at(x,y) != roomst->storage_height) continue;
+                if (!thing_is_invalid(find_base_thing_on_mapwho(TCls_Object,0,x,y))) continue;
+                pos->x.val = subtile_coord_center(x); pos->y.val = subtile_coord_center(y);
+                pos->z.val = get_thing_height_at_with_radius(thing,pos,radius);
+                if (!thing_in_wall_at_with_radius(thing,pos,radius)) return true;
+            }
         }
-        // Per room tile code ends
-        do
-        {
-            i = get_next_slab_number_in_room(i);
-        }
-        while (i == slbnum);
-        n++;
+        slab = get_next_slab_number_in_room(slab);
+        if (slab == 0) slab = room->slabs_list;
+        if (slab == first || slab == 0) break;
     }
-    if (i == 0)
-    {
-        if (n < room->slabs_count)
-        {
-            WARNLOG("Number of slabs in %s (%lu) is smaller than count (%u)",room_code_name(room->kind), n, room->slabs_count);
-        }
-        n = 0;
-        i = room->slabs_list;
-        while (i == slbnum)
-        {
-            i = get_next_slab_number_in_room(i);
-        }
-    }
-    // Sweep rooms starting on that index
-    unsigned long k = 0;
-    long nround;
-    MapSubtlCoord stl_x;
-    MapSubtlCoord stl_y;
-    while (i != 0)
-    {
-        if (i != slbnum)
-        {
-            stl_x = slab_subtile(slb_num_decode_x(i), 0);
-            stl_y = slab_subtile(slb_num_decode_y(i), 0);
-            // Per room tile code
-            MapSubtlCoord start_stl = THING_RANDOM(thing, AROUND_TILES_COUNT);
-            for (nround = 0; nround < AROUND_TILES_COUNT; nround++)
-            {
-                MapSubtlCoord x = start_stl % 3 + stl_x;
-                MapSubtlCoord y = start_stl / 3 + stl_y;
-                if ((roomst->storage_height < 0) || (get_floor_filled_subtiles_at(x, y) == roomst->storage_height))
-                {
-                    struct Thing* objtng = find_base_thing_on_mapwho(TCls_Object, 0, x, y);
-                    if (thing_is_invalid(objtng))
-                    {
-                        pos->x.val = subtile_coord_center(x);
-                        pos->y.val = subtile_coord_center(y);
-                        pos->z.val = get_thing_height_at_with_radius(thing, pos, nav_sizexy);
-                        if (!thing_in_wall_at_with_radius(thing, pos, nav_sizexy)) {
-                            return true;
-                        }
-                    }
-                }
-                start_stl = (start_stl + 1) % 9;
-            }
-        }
-        // Per room tile code ends
-        if (n+1 >= room->slabs_count)
-        {
-            n = 0;
-            i = room->slabs_list;
-            while (i == slbnum)
-            {
-                i = get_next_slab_number_in_room(i);
-            }
-        } else {
-            n++;
-            do
-            {
-                i = get_next_slab_number_in_room(i);
-            }
-            while (i == slbnum);
-        }
-        k++;
-        if (k > room->slabs_count) {
-            ERRORLOG("Infinite loop detected when sweeping room slabs list");
-            break;
-        }
-    }
-    // if the above fails, do a more thorough check
-    if (room->used_capacity <= room->total_capacity)
-    {
-        SYNCLOG("Could not find valid random point in %s %d for %s. Attempting thorough check.",room_code_name(room->kind),room->index,thing_model_name(thing));
-        k = 0;
-        for (i = room->slabs_list; (i != 0); i = get_next_slab_number_in_room(i))
-        {
-            if (i != slbnum)
-            {
-                stl_x = slab_subtile_center(slb_num_decode_x(i));
-                stl_y = slab_subtile_center(slb_num_decode_y(i));
-                for (nround = 0; nround < (AROUND_TILES_COUNT - 1); nround++)
-                {
-                    MapSubtlCoord astl_x = stl_x + around[nround].delta_x;
-                    MapSubtlCoord astl_y = stl_y + around[nround].delta_y;
-                    if ((roomst->storage_height < 0) || (get_floor_filled_subtiles_at(astl_x, astl_y) == roomst->storage_height))
-                    {
-                        struct Thing* objtng = find_base_thing_on_mapwho(TCls_Object, 0, astl_x, astl_y);
-                        if (thing_is_invalid(objtng))
-                        {
-                            pos->x.val = subtile_coord_center(astl_x);
-                            pos->y.val = subtile_coord_center(astl_y);
-                            pos->z.val = get_thing_height_at_with_radius(thing, pos, nav_sizexy);
-                            if (!thing_in_wall_at_with_radius(thing, pos, nav_sizexy)) {
-                                SYNCLOG("Thorough check succeeded where random check failed.");
-                                return true;
-                            }
-                        }
-                    }
-                }
-            }
-            k++;
-            if (k > room->slabs_count)
-            {
-                ERRORLOG("Infinite loop detected when sweeping room slabs list");
-                break;
-            }
-        }
-    }
-    SYNCLOG("Could not find any valid point in %s %d for %s",room_code_name(room->kind),room->index,thing_model_name(thing));
     return false;
 }
 
@@ -3418,6 +3378,7 @@ void kill_room_slab_and_contents(PlayerNumber plyr_idx, MapSlabCoord slb_x, MapS
 
 void free_room_structure(struct Room *room)
 {
+    ++room_membership_revision;
     PlayerNumber owner = room->owner;
 
     struct Dungeon *dungeon = get_dungeon(owner);

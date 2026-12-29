@@ -146,6 +146,7 @@ struct WorkerAccessMap {
     uint32_t allies;
     int32_t width, height;
     GameTurn rebuilt;
+    uint32_t generation;
     TbBool valid, closed;
 };
 // Separate by keeper, unsafe-terrain ability and PASS_LOCKED_DOORS. Openings
@@ -155,6 +156,7 @@ struct WorkerAccessMap {
 // for a proof on an unchanged map.
 static struct WorkerAccessMap worker_access_maps[PLAYERS_COUNT][2][2];
 static uint32_t worker_access_epoch;
+static uint32_t worker_access_generation;
 uint32_t ariadne_worker_access_epoch(void) { return worker_access_epoch; }
 
 static void worker_access_reset(void)
@@ -228,6 +230,7 @@ static void worker_access_build(struct WorkerAccessMap *m, uint32_t allies, TbBo
         }
     }
     m->rebuilt = get_gameturn(); m->closed = false; m->valid = true;
+    m->generation = ++worker_access_generation;
     route_cache_stats.access_builds++;
     route_cache_stats.access_cells += (uint64_t)w*h;
 }
@@ -259,6 +262,7 @@ static void worker_access_update_cell(long x, long y, NavColour colour)
             uint32_t other = (uint32_t)(y+dy)*m->width+x+dx+1;
             worker_access_union(m->parent,id,other);
         }
+        m->generation = ++worker_access_generation;
         route_cache_stats.access_openings++;
     }
 }
@@ -295,7 +299,7 @@ struct WorkerAccessQuery ariadne_worker_access_query(const struct Thing *thing, 
     // Endpoints in a solid/unknown cell are not a proof of disconnection;
     // defer those exceptional positions to the real navigation engine.
     if (!m->parent[id-1]) return q;
-    q.parent=m->parent; q.source=id; q.width=w; q.height=h;
+    q.parent=m->parent; q.source=worker_access_root(m->parent,id); q.generation=m->generation; q.width=w; q.height=h;
     return q;
 }
 
@@ -305,7 +309,7 @@ TbBool ariadne_worker_access_disconnected(const struct WorkerAccessQuery *q, con
     route_cache_stats.access_queries++;
     uint32_t id=worker_access_cell_id(q->width,q->height,dst);
     if (!id || !q->parent[id-1]) return false;
-    if (worker_access_root(q->parent,q->source) == worker_access_root(q->parent,id)) return false;
+    if (q->source == worker_access_root(q->parent,id)) return false;
     route_cache_stats.access_rejects++;
     return true;
 }

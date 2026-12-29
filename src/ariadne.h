@@ -274,7 +274,8 @@ uint32_t ariadne_route_query_revision(void);
 // synchronous dispatch/room scan, no intervening map mutation or load.
 struct WorkerAccessQuery {
     uint32_t *parent;
-    uint32_t source;
+    uint32_t source; // root, stable for one synchronous query
+    uint32_t generation;
     int32_t width, height;
 };
 uint32_t ariadne_worker_access_epoch(void);

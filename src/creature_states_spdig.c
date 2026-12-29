@@ -1164,11 +1164,11 @@ short creature_going_to_safety_for_toking(struct Thing *thing)
     struct Coord3d locpos = {};
     if (!get_flee_position(thing, &locpos))
     {
-        ERRORLOG("Couldn't get a flee position for %s index %d",thing_model_name(thing),(int)thing->index);
+        // No heart/lair route in this region: rest where we stand.
         internal_set_thing_state(thing, CrSt_ImpToking);
         return 1;
     }
-    if (setup_person_move_close_to_position(thing, locpos.x.stl.num, locpos.y.stl.num, NavRtF_Default))
+    if (setup_person_move_close_to_position(thing, locpos.x.stl.num, locpos.y.stl.num, NavRtF_Physical))
     {
         thing->continue_state = CrSt_ImpToking;
         return 1;
@@ -1181,9 +1181,9 @@ short imp_toking(struct Thing *creatng)
 {
     TRACE_THING(creatng);
     struct CreatureControl* cctrl = creature_control_get_from_thing(creatng);
-    if (!creature_would_benefit_from_healing(creatng))
+    if (!creature_would_benefit_from_healing(creatng) || creature_stats_get_from_thing(creatng)->toking_recovery <= 0)
     {
-        internal_set_thing_state(creatng, creatng->continue_state);
+        set_start_state(creatng);
         return 0;
     }
     if (cctrl->instance_id == CrInst_NULL)

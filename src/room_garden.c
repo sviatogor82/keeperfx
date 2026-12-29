@@ -22,6 +22,9 @@
 #include "globals.h"
 #include "bflib_basics.h"
 #include "room_data.h"
+#include "thing_navigate.h"
+#include "thing_list.h"
+#include "config_terrain.h"
 #include "player_data.h"
 #include "dungeon_data.h"
 #include "thing_data.h"
@@ -130,193 +133,111 @@ short room_grow_food(struct Room *room)
     return false;
 }
 
-TbBool recreate_repositioned_food_in_room_on_subtile(struct Room *room, MapSubtlCoord stl_x, MapSubtlCoord stl_y, struct RoomReposition * rrepos)
+// Count all retained objects before attempting to relocate anything. Store
+// individual Thing indices, not unique model IDs; preserve object identity,
+// chicken growth and workshop inventory on a successful relocation.
+static TbBool recount_food_matches(const struct Room *room, struct Thing *obj)
 {
-    if ((rrepos->used < 0) || (room->used_capacity >= room->total_capacity)) {
-        return false;
-    }
-    for (int ri = 0; ri < ROOM_REPOSITION_COUNT; ri++)
-    {
-        if (rrepos->models[ri] != 0)
-        {
-            struct Coord3d pos;
-            pos.x.val = subtile_coord_center(stl_x);
-            pos.y.val = subtile_coord_center(stl_y);
-            pos.z.val = 0;
-            struct Thing* foodtng = create_object(&pos, rrepos->models[ri], room->owner, -1);
-            if (!thing_is_invalid(foodtng))
-            {
-                rrepos->used--;
-                rrepos->models[ri] = 0;
-                rrepos->exp_level[ri] = 0;
-                return true;
-            }
-        }
-    }
-    return false;
-}
-
-void reposition_all_food_in_room_on_subtile(struct Room *room, MapSubtlCoord stl_x, MapSubtlCoord stl_y, struct RoomReposition * rrepos)
-{
-    struct Map* mapblk = get_map_block_at(stl_x, stl_y);
-    if (map_block_invalid(mapblk))
-        return;
-    unsigned long k = 0;
-    long i = get_mapwho_thing_index(mapblk);
-    while (i != 0)
-    {
-        struct Thing* thing = thing_get(i);
-        if (thing_is_invalid(thing))
-        {
-            WARNLOG("Jump out of things array");
-            break;
-        }
-        i = thing->next_on_mapblk;
-        // Per thing code
-        if (thing_is_object(thing))
-        {
-            ThingModel objkind = thing->model;
-            if (object_is_infant_food(thing) || object_is_growing_food(thing) || object_is_mature_food(thing))
-            {
-                if (!store_reposition_entry(rrepos, objkind)) {
-                    WARNLOG("Too many things to reposition in %s.",room_code_name(room->kind));
-                }
-                destroy_object(thing);
-            }
-        }
-        // Per thing code ends
-        k++;
-        if (k > THINGS_COUNT)
-        {
-            ERRORLOG("Infinite loop detected when sweeping things list");
-            break_mapwho_infinite_chain(mapblk);
-            break;
-        }
-    }
-}
-
-int check_food_on_subtile_for_reposition_in_room(struct Room *room, MapSubtlCoord stl_x, MapSubtlCoord stl_y)
-{
-    struct Map* mapblk = get_map_block_at(stl_x, stl_y);
-    if (map_block_invalid(mapblk))
-        return -2; // do nothing
-    struct RoomConfigStats* roomst = get_room_kind_stats(room->kind);
-    if ((roomst->storage_height >= 0) && (get_map_floor_filled_subtiles(mapblk) != roomst->storage_height)) {
-        return -1; // re-create all
-    }
-    int matching_things_at_subtile = 0;
-    unsigned long k = 0;
-    long i = get_mapwho_thing_index(mapblk);
-    while (i != 0)
-    {
-        struct Thing* thing = thing_get(i);
-        if (thing_is_invalid(thing))
-        {
-            WARNLOG("Jump out of things array");
-            break;
-        }
-        i = thing->next_on_mapblk;
-        // Per thing code
-        if (thing_is_object(thing))
-        {
-            if (object_is_infant_food(thing) || object_is_growing_food(thing) || object_is_mature_food(thing))
-            {
-                // If exceeded capacity of the room
-                if (room->used_capacity >= room->total_capacity)
-                {
-                    WARNLOG("The %s capacity %d exceeded; space used is %d",room_code_name(room->kind),(int)room->total_capacity,(int)room->used_capacity);
-                    return -1; // re-create all (this could save the object if there are duplicates)
-                } else
-                // If the thing is in wall, remove it but store to re-create later
-                if (thing_in_wall_at(thing, &thing->mappos))
-                {
-                    return -1; // re-create all
-                } else
-                {
-                    matching_things_at_subtile++;
-                }
-            }
-        }
-        // Per thing code ends
-        k++;
-        if (k > THINGS_COUNT)
-        {
-            ERRORLOG("Infinite loop detected when sweeping things list");
-            break_mapwho_infinite_chain(mapblk);
-            break;
-        }
-    }
-    return matching_things_at_subtile; // Increase used capacity
-}
-
-void count_and_reposition_food_in_room_on_subtile(struct Room *room, MapSubtlCoord stl_x, MapSubtlCoord stl_y, struct RoomReposition * rrepos)
-{
-    int matching_things_at_subtile = check_food_on_subtile_for_reposition_in_room(room, stl_x, stl_y);
-    if (matching_things_at_subtile > 0) {
-        // This subtile contains bodies
-        SYNCDBG(19,"Got %d matching things at (%d,%d)",(int)matching_things_at_subtile,(int)stl_x,(int)stl_y);
-        room->used_capacity += matching_things_at_subtile;
-    } else
-    {
-        switch (matching_things_at_subtile)
-        {
-        case -2:
-            // No matching things, but also cannot recreate anything on this subtile
-            break;
-        case -1:
-            // All matching things are to be removed from the subtile and stored for re-creation
-            reposition_all_food_in_room_on_subtile(room, stl_x, stl_y, rrepos);
-            break;
-        case 0:
-            // There are no matching things there, something can be re-created
-            recreate_repositioned_food_in_room_on_subtile(room, stl_x, stl_y, rrepos);
-            break;
-        default:
-            WARNLOG("Invalid value returned by reposition check");
-            break;
-        }
-    }
+    return thing_is_object(obj) && (object_is_infant_food(obj) || object_is_growing_food(obj) || object_is_mature_food(obj));
 }
 
 void count_food_in_room(struct Room *room)
 {
-    SYNCDBG(17,"Starting for %s index %d",room_code_name(room->kind),(int)room->index);
-    struct RoomReposition rrepos;
-    init_reposition_struct(&rrepos);
-    // Making two loops guarantees that no rrepos things will be lost
-    for (long n = 0; n < 2; n++)
+    ThingIndex pending[THINGS_COUNT];
+    unsigned int queued = 0, done = 0;
+    room->used_capacity = 0;
+    room->capacity_used_for_storage = 0;
+    const struct RoomConfigStats *roomst = get_room_kind_stats(room->kind);
+    unsigned long slab = room->slabs_list, visited = 0;
+    while (slab != 0 && visited++ < room->slabs_count)
     {
-        // The correct count should be taken from last sweep
-        room->used_capacity = 0;
-        room->capacity_used_for_storage = 0;
-        unsigned long k = 0;
-        unsigned long i = room->slabs_list;
-        while (i > 0)
+        MapSlabCoord sx = slb_num_decode_x(slab), sy = slb_num_decode_y(slab);
+        slab = get_next_slab_number_in_room(slab);
+        for (int dy = 0; dy < STL_PER_SLB; ++dy)
+        for (int dx = 0; dx < STL_PER_SLB; ++dx)
         {
-            MapSubtlCoord slb_x = slb_num_decode_x(i);
-            MapSubtlCoord slb_y = slb_num_decode_y(i);
-            // Per-slab code
-            for (long dy = 0; dy < STL_PER_SLB; dy++)
+            struct Map *blk = get_map_block_at(slab_subtile(sx,dx),slab_subtile(sy,dy));
+            if (map_block_invalid(blk)) continue;
+            TbBool height_ok = roomst->storage_height < 0 || get_map_floor_filled_subtiles(blk) == roomst->storage_height;
+            long idx = get_mapwho_thing_index(blk);
+            for (unsigned int n = 0; idx != 0 && n < THINGS_COUNT; ++n)
             {
-                for (long dx = 0; dx < STL_PER_SLB; dx++)
+                struct Thing *obj = thing_get(idx);
+                if (thing_is_invalid(obj)) break;
+                idx = obj->next_on_mapblk;
+                if (!recount_food_matches(room,obj)) continue;
+                int cap = get_required_room_capacity_for_object(RoRoF_FoodStorage,obj->model,0);
+                TbBool fits = height_ok && !thing_in_wall_at(obj,&obj->mappos);
+                if (!fits && height_ok)
                 {
-                    count_and_reposition_food_in_room_on_subtile(room, slab_subtile(slb_x,dx), slab_subtile(slb_y,dy), &rrepos);
+                    struct Coord3d adjusted = obj->mappos;
+                    adjusted.z.val = get_thing_height_at(obj,&adjusted);
+                    if (!thing_in_wall_at(obj,&adjusted))
+                    {
+                        move_thing_in_map(obj,&adjusted);
+                        fits = true;
+                    }
                 }
+                if (fits && room->used_capacity + cap <= room->total_capacity)
+                    room->used_capacity += cap;
+                else if (queued < THINGS_COUNT) pending[queued++] = obj->index;
             }
-            // Per-slab code ends
-            i = get_next_slab_number_in_room(i);
-            k++;
-            if (k > room->slabs_count)
+        }
+    }
+    if (slab != 0) ERRORLOG("Room slabs list length exceeded when recounting %s",room_code_name(room->kind));
+    // The full count above prevents recreating items ahead of existing ones.
+    slab = room->slabs_list; visited = 0;
+    while (slab != 0 && done < queued && room->used_capacity < room->total_capacity && visited++ < room->slabs_count)
+    {
+        MapSlabCoord sx = slb_num_decode_x(slab), sy = slb_num_decode_y(slab);
+        slab = get_next_slab_number_in_room(slab);
+        for (int dy = 0; dy < STL_PER_SLB && done < queued && room->used_capacity < room->total_capacity; ++dy)
+        for (int dx = 0; dx < STL_PER_SLB && done < queued && room->used_capacity < room->total_capacity; ++dx)
+        {
+            MapSubtlCoord x = slab_subtile(sx,dx), y = slab_subtile(sy,dy);
+            struct Map *blk = get_map_block_at(x,y);
+            if (map_block_invalid(blk) || (blk->flags & SlbAtFlg_Blocking) ||
+                (roomst->storage_height >= 0 && get_map_floor_filled_subtiles(blk) != roomst->storage_height)) continue;
+            // Room decoration is not a storage item. Use the same occupancy
+            // criterion as the original recount, not an arbitrary object test.
+            TbBool occupied = false;
+            long idx = get_mapwho_thing_index(blk);
+            for (unsigned int n = 0; idx != 0 && n < THINGS_COUNT; ++n)
             {
-                ERRORLOG("Infinite loop detected when sweeping room slabs");
+                struct Thing *other = thing_get(idx);
+                if (thing_is_invalid(other)) { occupied = true; break; }
+                idx = other->next_on_mapblk;
+                if (recount_food_matches(room,other)) { occupied = true; break; }
+            }
+            if (occupied) continue;
+            // A large item may not fit here, while a later smaller one can.
+            for (unsigned candidate=done; candidate<queued; ++candidate)
+            {
+                struct Thing *obj = thing_get(pending[candidate]);
+                if (!thing_exists(obj) || !recount_food_matches(room,obj)) continue;
+                int cap = get_required_room_capacity_for_object(RoRoF_FoodStorage,obj->model,0);
+                if (room->used_capacity + cap > room->total_capacity) continue;
+                struct Coord3d pos = obj->mappos;
+                pos.x.val = subtile_coord_center(x); pos.y.val = subtile_coord_center(y);
+                pos.z.val = get_thing_height_at(obj,&pos);
+                if (thing_in_wall_at(obj,&pos)) continue;
+                move_thing_in_map(obj,&pos);
+                room->used_capacity += cap;
+                pending[candidate] = pending[done];
+                pending[done++] = obj->index;
                 break;
             }
         }
     }
-    SYNCDBG(7,"The %s index %d contains %d food",room_code_name(room->kind),(int)room->index,(int)room->used_capacity);
-    if (rrepos.used > 0) {
-        ERRORLOG("The %s index %d capacity %d wasn't enough; %d items belonging to player %d dropped",
-          room_code_name(room->kind),(int)room->index,(int)room->total_capacity,(int)rrepos.used,(int)room->owner);
+    // Preserve the original true-overflow policy, but only after counting and
+    // attempting to relocate every individual object into actual free space.
+    if (done < queued)
+        WARNLOG("The %s index %d cannot retain %u excess or unplaceable items",room_code_name(room->kind),(int)room->index,queued-done);
+    while (done < queued)
+    {
+        struct Thing *obj = thing_get(pending[done++]);
+        if (!thing_exists(obj) || !recount_food_matches(room,obj)) continue;
+        destroy_object(obj);
     }
     room->capacity_used_for_storage = room->used_capacity;
 }

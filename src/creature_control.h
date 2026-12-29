@@ -299,6 +299,7 @@ struct CreatureControl {
       } workshop;
       struct {
         ThingIndex foodtng_idx;
+        GameTurn foodtng_creation;
       } eating;
       struct {
         unsigned char job_stage;

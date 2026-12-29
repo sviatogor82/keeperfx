@@ -46,6 +46,7 @@ short cleanup_door_combat(struct Thing *thing);
 short cleanup_object_combat(struct Thing *thing);
 short cleanup_seek_the_enemy(struct Thing *thing);
 short creature_combat_flee(struct Thing *thing);
+TbBool creature_flee_recovery_check(struct Thing *thing, TbBool *attacked_out);
 short creature_door_combat(struct Thing *thing);
 short creature_in_combat(struct Thing *thing);
 short creature_object_combat(struct Thing *thing);

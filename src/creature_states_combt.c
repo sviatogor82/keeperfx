@@ -46,6 +46,7 @@
 #include "map_blocks.h"
 #include "map_utils.h"
 #include "ariadne_wallhug.h"
+#include "ariadne.h"
 #include "gui_soundmsgs.h"
 #include "game_legacy.h"
 #include "engine_redraw.h"
@@ -1349,21 +1350,92 @@ CrAttackType check_for_possible_combat_within_distance(struct Thing *creatng, st
     return attack_type;
 }
 
+// Opponent indices can survive a removed/reused Thing or a missed combat
+// cleanup. Only an actual reciprocal combat assignment counts as an attacker.
+static TbBool flee_attacker_valid(const struct Thing *victim, ThingIndex idx, unsigned char combat_flag)
+{
+    struct Thing *enemy = thing_get(idx);
+    if (!thing_exists(enemy) || !thing_is_creature(enemy)) return false;
+    const struct CreatureControl *ec = creature_control_get_from_thing(enemy);
+    return !creature_control_invalid(ec) && (ec->combat_flags & combat_flag) &&
+        ec->combat.battle_enemy_idx == victim->index && ec->combat.battle_enemy_crtn == victim->creation_turn;
+}
+
+static TbBool flee_attacker_active(const struct Thing *victim, ThingIndex idx, TbBool ranged)
+{
+    const struct Thing *enemy = thing_get(idx);
+    if (enemy->health <= 0 || thing_is_picked_up(enemy) || creature_is_dying(enemy) ||
+        creature_is_being_unconscious(enemy)) return false;
+    if (ariadne_worker_route_disconnected(enemy,&enemy->mappos,&victim->mappos))
+    {
+        // A ranged creature might still shoot across a gap. Do not ignore a
+        // real threat merely because walking between the cells is impossible.
+        if (!ranged || !combat_has_line_of_sight(enemy,victim,get_combat_distance(enemy,victim))) return false;
+    }
+    return true;
+}
+
+static TbBool validate_flee_attackers(struct Thing *victim)
+{
+    struct CreatureControl *cc = creature_control_get_from_thing(victim);
+    unsigned melee = 0, ranged = 0;
+    TbBool attacked = false;
+    for (int i = 0; i < COMBAT_MELEE_OPPONENTS_LIMIT; ++i)
+    {
+        ThingIndex idx = cc->opponents_melee[i];
+        if (flee_attacker_valid(victim,idx,CmbtF_Melee))
+        {
+            ++melee;
+            if (flee_attacker_active(victim,idx,false)) attacked = true;
+        }
+        else cc->opponents_melee[i] = 0;
+    }
+    for (int i = 0; i < COMBAT_RANGED_OPPONENTS_LIMIT; ++i)
+    {
+        ThingIndex idx = cc->opponents_ranged[i];
+        if (flee_attacker_valid(victim,idx,CmbtF_Ranged))
+        {
+            ++ranged;
+            if (flee_attacker_active(victim,idx,true)) attacked = true;
+        }
+        else cc->opponents_ranged[i] = 0;
+    }
+    cc->opponents_melee_count = melee; cc->opponents_ranged_count = ranged;
+    return attacked;
+}
+
+TbBool creature_flee_recovery_check(struct Thing *creatng, TbBool *attacked_out)
+{
+    struct CreatureControl *cctrl = creature_control_get_from_thing(creatng);
+    GameTurn now = get_gameturn();
+    if (cctrl->flee_start_turn == 0 || cctrl->flee_start_turn > now)
+        cctrl->flee_start_turn = now;
+    TbBool attacked = validate_flee_attackers(creatng);
+    if (attacked) cctrl->flee_start_turn = now;
+    if (attacked_out) *attacked_out = attacked;
+    if (!attacked && !creature_under_spell_effect(creatng, CSAfF_Fear) &&
+        now - cctrl->flee_start_turn > game.conf.rules[creatng->owner].creature.game_turns_in_flee)
+    {
+        cctrl->flee_start_turn = 0;
+        set_start_state(creatng);
+        return true;
+    }
+    return false;
+}
+
 short creature_combat_flee(struct Thing *creatng)
 {
-    struct CreatureControl* cctrl = creature_control_get_from_thing(creatng);
-    GameTurnDelta turns_in_flee = get_gameturn() - (GameTurnDelta)cctrl->flee_start_turn;
-    if (cctrl->flee_start_turn == 0)
-    {
-        turns_in_flee = 0;
-    }
+    struct CreatureControl *cctrl = creature_control_get_from_thing(creatng);
+    TbBool attacked;
+    if (creature_flee_recovery_check(creatng,&attacked)) return 1;
+    GameTurn now = get_gameturn();
+    GameTurnDelta turns_in_flee = now - cctrl->flee_start_turn;
     if (get_chessboard_distance(&creatng->mappos, &cctrl->flee_pos) >= slab_coord(2))
     {
         SYNCDBG(8,"Starting distant flee for %s index %d",thing_model_name(creatng),(int)creatng->index);
-        if (has_melee_combat_attackers(creatng) || has_ranged_combat_attackers(creatng)
-          || creature_requires_healing(creatng))
+        if (attacked)
         {
-            if (creature_move_to(creatng, &cctrl->flee_pos, cctrl->max_speed, 0, 0) == -1)
+            if (creature_move_to(creatng, &cctrl->flee_pos, cctrl->max_speed, is_hero_thing(creatng) ? NavRtF_Default : NavRtF_Physical, 0) == -1)
             {
                 cctrl->flee_pos.x.val = creatng->mappos.x.val;
                 cctrl->flee_pos.y.val = creatng->mappos.y.val;
@@ -1378,7 +1450,7 @@ short creature_combat_flee(struct Thing *creatng)
                 escape_turns = 50;
             if (turns_in_flee <= escape_turns)
             {
-                if (creature_move_to(creatng, &cctrl->flee_pos, cctrl->max_speed, 0, 0) == -1) {
+                if (creature_move_to(creatng, &cctrl->flee_pos, cctrl->max_speed, is_hero_thing(creatng) ? NavRtF_Default : NavRtF_Physical, 0) == -1) {
                     cctrl->flee_pos.x.val = creatng->mappos.x.val;
                     cctrl->flee_pos.y.val = creatng->mappos.y.val;
                     cctrl->flee_pos.z.val = creatng->mappos.z.val;
@@ -1396,11 +1468,13 @@ short creature_combat_flee(struct Thing *creatng)
     } else
     {
         SYNCDBG(8,"Starting near flee for %s index %d",thing_model_name(creatng),(int)creatng->index);
-        if (turns_in_flee > 8)
+        if (((turns_in_flee > 8) || (attacked && ((now + creatng->index) & 7) == 0)) &&
+            !creature_under_spell_effect(creatng, CSAfF_Fear))
         {
             struct Thing *fightng;
             CrAttackType attack_type = check_for_possible_combat_within_distance(creatng, &fightng, 2304);
-            if (attack_type > AttckT_Unset)
+            if (attack_type > AttckT_Unset &&
+                (!thing_is_creature_digger(creatng) || !creature_too_scared_for_combat(creatng, fightng)))
             {
                 set_creature_in_combat_to_the_death(creatng, fightng, attack_type);
                 return 1;
@@ -3177,9 +3251,7 @@ TbBool creature_look_for_combat(struct Thing *creatng)
     CrAttackType attack_type = check_for_possible_combat(creatng, &enmtng);
     if (attack_type <= AttckT_Unset)
     {
-        if ( (cctrl->opponents_melee_count == 0) && (cctrl->opponents_ranged_count == 0) ) {
-            return false;
-        }
+        if (!validate_flee_attackers(creatng)) return false;
         CrInstance inst_id = get_self_spell_casting(creatng);
         if (inst_id > CrInst_NULL)
         {
@@ -3189,12 +3261,9 @@ TbBool creature_look_for_combat(struct Thing *creatng)
         if (!external_set_thing_state(creatng, CrSt_CreatureCombatFlee)) {
             return false;
         }
-        if (setup_combat_flee_position(creatng))
-        {
-            cctrl->flee_start_turn = get_gameturn();
-            return true;
-        }
-        return false;
+        setup_combat_flee_position(creatng);
+        cctrl->flee_start_turn = get_gameturn();
+        return true;
     }
 
     if (cctrl->combat_flags != 0)
@@ -3237,12 +3306,9 @@ TbBool creature_look_for_combat(struct Thing *creatng)
         ERRORLOG("The %s index %d is scared but cannot flee",thing_model_name(creatng),(int)creatng->index);
         return false;
     }
-    if (setup_combat_flee_position(creatng))
-    {
-        cctrl->flee_start_turn = get_gameturn();
-        return true;
-    }
-    return false;
+    setup_combat_flee_position(creatng);
+    cctrl->flee_start_turn = get_gameturn();
+    return true;
 }
 
 TbBool creature_look_for_enemy_heart_combat(struct Thing *thing)

@@ -719,202 +719,120 @@ EventIndex update_workshop_object_pickup_event(struct Thing *creatng, struct Thi
     return evidx;
 }
 
-TbBool recreate_repositioned_crate_in_room_on_subtile(struct Room *room, MapSubtlCoord stl_x, MapSubtlCoord stl_y, struct RoomReposition * rrepos)
+// Count all retained objects before attempting to relocate anything. Store
+// individual Thing indices, not unique model IDs; preserve object identity,
+// chicken growth and workshop inventory on a successful relocation.
+static TbBool recount_crate_matches(const struct Room *room, struct Thing *obj)
 {
-    if ((rrepos->used < 0) || (room->used_capacity >= room->total_capacity)) {
-        return false;
-    }
-    for (int ri = 0; ri < ROOM_REPOSITION_COUNT; ri++)
-    {
-        if (rrepos->models[ri] != 0)
-        {
-            struct Thing* objtng = create_crate_in_workshop(room, rrepos->models[ri], stl_x, stl_y);
-            if (!thing_is_invalid(objtng))
-            {
-                rrepos->used--;
-                rrepos->models[ri] = 0;
-                return true;
-            }
-        }
-    }
-    return false;
+    return thing_is_workshop_crate(obj) && !thing_is_dragged_or_pulled(obj) && obj->owner == room->owner;
 }
 
-int check_crates_on_subtile_for_reposition_in_room(struct Room *room, MapSubtlCoord stl_x, MapSubtlCoord stl_y)
-{
-    struct Map* mapblk = get_map_block_at(stl_x, stl_y);
-    if (map_block_invalid(mapblk))
-        return -2; // do nothing
-    struct RoomConfigStats* roomst = get_room_kind_stats(room->kind);
-    if ((roomst->storage_height >= 0) && (get_map_floor_filled_subtiles(mapblk) != roomst->storage_height)) {
-        return -1; // re-create all
-    }
-    int matching_things_at_subtile = 0;
-    unsigned long k = 0;
-    long i = get_mapwho_thing_index(mapblk);
-    while (i != 0)
-    {
-        struct Thing* thing = thing_get(i);
-        if (thing_is_invalid(thing))
-        {
-            WARNLOG("Jump out of things array");
-            break;
-        }
-        i = thing->next_on_mapblk;
-        // Per thing code
-        if (thing_is_workshop_crate(thing) && !thing_is_dragged_or_pulled(thing) && (thing->owner == room->owner))
-        {
-            // If exceeded capacity of the library
-            if (room->used_capacity >= room->total_capacity)
-            {
-                WARNLOG("The %s capacity %d exceeded; space used is %d",room_code_name(room->kind),(int)room->total_capacity,(int)room->used_capacity);
-                return -1; // re-create all (this could save the object if there are duplicates)
-            } else
-            // If the thing is in wall, remove it but store to re-create later
-            if (thing_in_wall_at(thing, &thing->mappos))
-            {
-                if (position_over_floor_level(thing, &thing->mappos)) //If it's inside the floors, simply move it up and count it.
-                {
-                    matching_things_at_subtile++;
-                }
-                else
-                {
-                    return -1; // If it's inside the wall or cannot be moved up, recreate all items.
-                }
-            } else
-            {
-                matching_things_at_subtile++;
-            }
-        }
-        // Per thing code ends
-        k++;
-        if (k > THINGS_COUNT)
-        {
-            ERRORLOG("Infinite loop detected when sweeping things list");
-            break_mapwho_infinite_chain(mapblk);
-            break;
-        }
-    }
-    return matching_things_at_subtile; // Increase used capacity
-}
-
-void reposition_all_crates_in_room_on_subtile(struct Room *room, MapSubtlCoord stl_x, MapSubtlCoord stl_y, struct RoomReposition * rrepos)
-{
-    struct Map* mapblk = get_map_block_at(stl_x, stl_y);
-    if (map_block_invalid(mapblk))
-        return;
-    unsigned long k = 0;
-    long i = get_mapwho_thing_index(mapblk);
-    while (i != 0)
-    {
-        struct Thing* thing = thing_get(i);
-        if (thing_is_invalid(thing))
-        {
-            WARNLOG("Jump out of things array");
-            break;
-        }
-        i = thing->next_on_mapblk;
-        // Per thing code
-        if (thing_is_workshop_crate(thing) && !thing_is_dragged_or_pulled(thing) && (thing->owner == room->owner))
-        {
-            ThingModel objkind = thing->model;
-            ThingClass tngclass = crate_thing_to_workshop_item_class(thing);
-            ThingModel tngmodel = crate_thing_to_workshop_item_model(thing);
-            if (!store_reposition_entry(rrepos, objkind)) {
-                WARNLOG("Too many things to reposition in %s index %d",room_code_name(room->kind),(int)room->index);
-            }
-            if (!is_neutral_thing(thing) && player_exists(get_player(thing->owner)))
-            {
-                if (remove_workshop_item_from_amount_stored(thing->owner, tngclass, tngmodel, WrkCrtF_NoOffmap) > WrkCrtS_None) {
-                    remove_workshop_item_from_amount_placeable(thing->owner, tngclass, tngmodel);
-                }
-            }
-            destroy_object(thing);
-        }
-        // Per thing code ends
-        k++;
-        if (k > THINGS_COUNT)
-        {
-            ERRORLOG("Infinite loop detected when sweeping things list");
-            break_mapwho_infinite_chain(mapblk);
-            break;
-        }
-    }
-}
-
-void count_and_reposition_crates_in_room_on_subtile(struct Room *room, MapSubtlCoord stl_x, MapSubtlCoord stl_y, struct RoomReposition * rrepos)
-{
-    int matching_things_at_subtile = check_crates_on_subtile_for_reposition_in_room(room, stl_x, stl_y);
-    if (matching_things_at_subtile > 0) {
-        // This subtile contains matching things
-        SYNCDBG(19,"Got %d matching things at (%d,%d)",(int)matching_things_at_subtile,(int)stl_x,(int)stl_y);
-        room->used_capacity += matching_things_at_subtile;
-    } else
-    {
-        switch (matching_things_at_subtile)
-        {
-        case -2:
-            // No matching things, but also cannot recreate anything on this subtile
-            break;
-        case -1:
-            // All matching things are to be removed from the subtile and stored for re-creation
-            reposition_all_crates_in_room_on_subtile(room, stl_x, stl_y, rrepos);
-            break;
-        case 0:
-            // There are no matching things there, something can be re-created
-            recreate_repositioned_crate_in_room_on_subtile(room, stl_x, stl_y, rrepos);
-            break;
-        default:
-            WARNLOG("Invalid value returned by reposition check");
-            break;
-        }
-    }
-}
-
-/**
- * Updates count of crates (used capacity) in a workshop.
- * Also repositions crates which are in solid columns.
- * @param room The room to be recomputed and repositioned.
- */
 void count_crates_in_room(struct Room *room)
 {
-    SYNCDBG(17,"Starting for %s",room_code_name(room->kind));
-    struct RoomReposition rrepos;
-    init_reposition_struct(&rrepos);
-    // Making two loops guarantees that no rrepos things will be lost
-    for (long n = 0; n < 2; n++)
+    ThingIndex pending[THINGS_COUNT];
+    unsigned int queued = 0, done = 0;
+    room->used_capacity = 0;
+    room->capacity_used_for_storage = 0;
+    const struct RoomConfigStats *roomst = get_room_kind_stats(room->kind);
+    unsigned long slab = room->slabs_list, visited = 0;
+    while (slab != 0 && visited++ < room->slabs_count)
     {
-        // The correct count should be taken from last sweep
-        room->used_capacity = 0;
-        room->capacity_used_for_storage = 0;
-        unsigned long k = 0;
-        unsigned long i = room->slabs_list;
-        while (i > 0)
+        MapSlabCoord sx = slb_num_decode_x(slab), sy = slb_num_decode_y(slab);
+        slab = get_next_slab_number_in_room(slab);
+        for (int dy = 0; dy < STL_PER_SLB; ++dy)
+        for (int dx = 0; dx < STL_PER_SLB; ++dx)
         {
-            MapSubtlCoord slb_x = slb_num_decode_x(i);
-            MapSubtlCoord slb_y = slb_num_decode_y(i);
-            // Per-slab code
-            for (long dy = 0; dy < STL_PER_SLB; dy++)
+            struct Map *blk = get_map_block_at(slab_subtile(sx,dx),slab_subtile(sy,dy));
+            if (map_block_invalid(blk)) continue;
+            TbBool height_ok = roomst->storage_height < 0 || get_map_floor_filled_subtiles(blk) == roomst->storage_height;
+            long idx = get_mapwho_thing_index(blk);
+            for (unsigned int n = 0; idx != 0 && n < THINGS_COUNT; ++n)
             {
-                for (long dx = 0; dx < STL_PER_SLB; dx++)
+                struct Thing *obj = thing_get(idx);
+                if (thing_is_invalid(obj)) break;
+                idx = obj->next_on_mapblk;
+                if (!recount_crate_matches(room,obj)) continue;
+                int cap = 1;
+                TbBool fits = height_ok && !thing_in_wall_at(obj,&obj->mappos);
+                if (!fits && height_ok)
                 {
-                    count_and_reposition_crates_in_room_on_subtile(room, STL_PER_SLB*slb_x+dx, STL_PER_SLB*slb_y+dy, &rrepos);
+                    struct Coord3d adjusted = obj->mappos;
+                    adjusted.z.val = get_thing_height_at(obj,&adjusted);
+                    if (!thing_in_wall_at(obj,&adjusted))
+                    {
+                        move_thing_in_map(obj,&adjusted);
+                        fits = true;
+                    }
                 }
+                if (fits && room->used_capacity + cap <= room->total_capacity)
+                    room->used_capacity += cap;
+                else if (queued < THINGS_COUNT) pending[queued++] = obj->index;
             }
-            // Per-slab code ends
-            i = get_next_slab_number_in_room(i);
-            k++;
-            if (k > room->slabs_count)
+        }
+    }
+    if (slab != 0) ERRORLOG("Room slabs list length exceeded when recounting %s",room_code_name(room->kind));
+    // The full count above prevents recreating items ahead of existing ones.
+    slab = room->slabs_list; visited = 0;
+    while (slab != 0 && done < queued && room->used_capacity < room->total_capacity && visited++ < room->slabs_count)
+    {
+        MapSlabCoord sx = slb_num_decode_x(slab), sy = slb_num_decode_y(slab);
+        slab = get_next_slab_number_in_room(slab);
+        for (int dy = 0; dy < STL_PER_SLB && done < queued && room->used_capacity < room->total_capacity; ++dy)
+        for (int dx = 0; dx < STL_PER_SLB && done < queued && room->used_capacity < room->total_capacity; ++dx)
+        {
+            MapSubtlCoord x = slab_subtile(sx,dx), y = slab_subtile(sy,dy);
+            struct Map *blk = get_map_block_at(x,y);
+            if (map_block_invalid(blk) || (blk->flags & SlbAtFlg_Blocking) ||
+                (roomst->storage_height >= 0 && get_map_floor_filled_subtiles(blk) != roomst->storage_height)) continue;
+            // Room decoration is not a storage item. Use the same occupancy
+            // criterion as the original recount, not an arbitrary object test.
+            TbBool occupied = false;
+            long idx = get_mapwho_thing_index(blk);
+            for (unsigned int n = 0; idx != 0 && n < THINGS_COUNT; ++n)
             {
-                ERRORLOG("Infinite loop detected when sweeping room slabs");
+                struct Thing *other = thing_get(idx);
+                if (thing_is_invalid(other)) { occupied = true; break; }
+                idx = other->next_on_mapblk;
+                if (recount_crate_matches(room,other)) { occupied = true; break; }
+            }
+            if (occupied) continue;
+            // A large item may not fit here, while a later smaller one can.
+            for (unsigned candidate=done; candidate<queued; ++candidate)
+            {
+                struct Thing *obj = thing_get(pending[candidate]);
+                if (!thing_exists(obj) || !recount_crate_matches(room,obj)) continue;
+                int cap = 1;
+                if (room->used_capacity + cap > room->total_capacity) continue;
+                struct Coord3d pos = obj->mappos;
+                pos.x.val = subtile_coord_center(x); pos.y.val = subtile_coord_center(y);
+                pos.z.val = get_thing_height_at(obj,&pos);
+                if (thing_in_wall_at(obj,&pos)) continue;
+                move_thing_in_map(obj,&pos);
+                room->used_capacity += cap;
+                pending[candidate] = pending[done];
+                pending[done++] = obj->index;
                 break;
             }
         }
     }
-    if (rrepos.used > 0) {
-        ERRORLOG("The %s index %d capacity %d wasn't enough; %d items belonging to player %d dropped",
-          room_code_name(room->kind),(int)room->index,(int)room->total_capacity,(int)rrepos.used,(int)room->owner);
+    // Preserve the original true-overflow policy, but only after counting and
+    // attempting to relocate every individual object into actual free space.
+    if (done < queued)
+        WARNLOG("The %s index %d cannot retain %u excess or unplaceable items",room_code_name(room->kind),(int)room->index,queued-done);
+    while (done < queued)
+    {
+        struct Thing *obj = thing_get(pending[done++]);
+        if (!thing_exists(obj) || !recount_crate_matches(room,obj)) continue;
+            if (!is_neutral_thing(obj) && player_exists(get_player(obj->owner)))
+            {
+                ThingClass cls = crate_thing_to_workshop_item_class(obj);
+                ThingModel model = crate_thing_to_workshop_item_model(obj);
+                if (remove_workshop_item_from_amount_stored(obj->owner,cls,model,WrkCrtF_NoOffmap) > WrkCrtS_None)
+                    remove_workshop_item_from_amount_placeable(obj->owner,cls,model);
+            }
+        destroy_object(obj);
     }
     room->capacity_used_for_storage = room->used_capacity;
 }
+
 /******************************************************************************/
