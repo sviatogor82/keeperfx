@@ -39,6 +39,20 @@
 #include "dungeon_data.h"
 #include "game_legacy.h"
 #include "room_entrance.h"
+#include "room_jobs.h"
+#include "room_workshop.h"
+#include "creature_control.h"
+#include "creature_jobs.h"
+#include "creature_states_train.h"
+#include "creature_states_rsrch.h"
+#include "creature_states_scavn.h"
+#include "creature_states_mood.h"
+#include "thing_creature.h"
+#include "thing_corpses.h"
+#include "thing_list.h"
+#include "player_data.h"
+#include "map_data.h"
+#include "slab_data.h"
 #include "post_inc.h"
 
 #ifdef __cplusplus
@@ -206,6 +220,27 @@ long computer_setup_attack1(struct Computer2 *comp, struct ComputerProcess *cpro
     return CProcRet_Continue;
 }
 
+static TbBool is_room_build_task(const struct ComputerTask *task)
+{
+    const int type = task->ttype == CTT_WaitForBridge ? task->ottype : task->ttype;
+    return type == CTT_DigRoomPassage || type == CTT_DigRoom ||
+        type == CTT_CheckRoomDug || type == CTT_PlaceRoom;
+}
+
+static TbBool room_build_pending(const struct Computer2 *comp, RoomKind kind)
+{
+    long i = comp->task_idx;
+    for (unsigned n = 0; i != 0 && n < COMPUTER_TASKS_COUNT; ++n)
+    {
+        const struct ComputerTask *task = get_computer_task(i);
+        if (computer_task_invalid(task)) break;
+        if (flag_is_set(task->flags, ComTsk_Unkn0001) && is_room_build_task(task) && task->rkind == kind)
+            return true;
+        i = task->next_task;
+    }
+    return false;
+}
+
 long count_no_room_build_tasks(const struct Computer2 *comp)
 {
     long count = 0;
@@ -224,8 +259,7 @@ long count_no_room_build_tasks(const struct Computer2 *comp)
         if (flag_is_set(ctask->flags, ComTsk_Unkn0001))
         {
             unsigned char ttype = ctask->ttype;
-            if ((ttype == CTT_DigRoomPassage) || (ttype == CTT_DigRoom)
-             || (ttype == CTT_CheckRoomDug) || (ttype == CTT_PlaceRoom)) {
+            if (is_room_build_task(ctask)) {
                 SYNCDBG(9,"Task %d is matching, type %d, building %s",(int)i,(int)ttype,room_code_name(ctask->rkind));
                 count++;
             }
@@ -292,7 +326,7 @@ long computer_check_build_all_rooms(struct Computer2 *comp, struct ComputerProce
     }
     for (struct ValidRooms* bldroom = valid_rooms_to_build; bldroom->rkind > 0; bldroom++)
     {
-        if (!dungeon_has_room(dungeon, bldroom->rkind))
+        if (!dungeon_has_room(dungeon, bldroom->rkind) && !room_build_pending(comp, bldroom->rkind))
         {
             if (computer_check_room_available(comp, bldroom->rkind) == IAvail_Now) {
                 SYNCDBG(8,"Going to build %s",room_code_name(bldroom->rkind));
@@ -348,9 +382,177 @@ long computer_get_room_kind_free_capacity(struct Computer2 *comp, RoomKind room_
     return total_capacity - used_capacity;
 }
 
+/* Count rooms themselves, not slabs or the legacy 8-bit discrete count.
+ * Exclude a room whose construction has already started but not finished. */
+static long completed_room_count(const struct Computer2 *comp, RoomKind kind)
+{
+    long count = 0;
+    RoomIndex partial[COMPUTER_TASKS_COUNT];
+    unsigned npartial = 0;
+    for (long i = comp->task_idx, n = 0; i != 0 && n < COMPUTER_TASKS_COUNT; ++n)
+    {
+        const struct ComputerTask *task = get_computer_task(i);
+        if (computer_task_invalid(task)) break;
+        if (task->ttype == CTT_PlaceRoom && task->rkind == kind && task->dig.room.slabs_processed > 0)
+        {
+            const struct Room *room = subtile_room_get(task->new_room_pos.x.stl.num, task->new_room_pos.y.stl.num);
+            if (room_exists(room) && room->owner == comp->dungeon->owner && room->kind == kind)
+                partial[npartial++] = room->index;
+        }
+        i = task->next_task;
+    }
+    for (long i = comp->dungeon->room_list_start[kind], n = 0; i != 0 && n < ROOMS_COUNT; ++n)
+    {
+        const struct Room *room = room_get(i);
+        if (!room_exists(room)) break;
+        TbBool building = false;
+        for (unsigned j = 0; j < npartial; ++j)
+            if (partial[j] == room->index) building = true;
+        if (!building) ++count;
+        i = room->next_of_owner;
+    }
+    return count;
+}
+
+static TbBool room_has_local_pending_object(const struct Dungeon *dungeon, const struct Thing *thing)
+{
+    if (thing_is_picked_up(thing) || !thing_revealed(thing, dungeon->owner)) return false;
+    const struct SlabMap *slab = get_slabmap_for_subtile(thing->mappos.x.stl.num, thing->mappos.y.stl.num);
+    return !slabmap_block_invalid(slab) && slabmap_owner(slab) == dungeon->owner;
+}
+
+/* These two engine queries implement the same target eligibility as the actual scavenging state.
+ * No random target selection is done by the construction planner. */
+extern TbBool can_scavenge_creature_from_pool(const struct Dungeon *dungeon, ThingModel model);
+extern TbBool thing_is_valid_scavenge_target(const struct Thing *calltng, const struct Thing *scavtng);
+
+static TbBool has_scavenging_candidate(const struct Thing *thing, const struct Dungeon *dungeon)
+{
+    if (can_scavenge_creature_from_pool(dungeon, thing->model)) return true;
+    for (long i = get_thing_class_list_head(TCls_Creature), n = 0; i != 0 && n < THINGS_COUNT; ++n)
+    {
+        const struct Thing *target = thing_get(i);
+        if (thing_is_invalid(target)) break;
+        if (thing_is_valid_scavenge_target(thing, target)) return true;
+        i = target->next_of_class;
+    }
+    return false;
+}
+
+static long unmet_worker_capacity(const struct Dungeon *dungeon, CreatureJob job, long spare)
+{
+    // Demand comes from idle eligible workers with a configured preference for this job.
+    // Already employed creatures do not create simultaneous demand for other rooms.
+    if (worker_needed_in_dungeons_room_role(dungeon, get_room_role_for_job(job)) <= 0) return 0;
+    long demand = 0;
+    signed char scavenge_candidate[CREATURE_TYPES_MAX] = {0};
+    for (long i = dungeon->creatr_list_start, n = 0; i != 0 && n < CREATURES_COUNT; ++n)
+    {
+        const struct Thing *thing = thing_get(i);
+        if (thing_is_invalid(thing)) break;
+        const struct CreatureControl *cctrl = creature_control_get_from_thing(thing);
+        if (creature_control_invalid(cctrl)) break;
+        i = cctrl->players_next_creature_idx;
+        if (creature_is_kept_in_custody(thing) || creature_is_dying(thing) ||
+            creature_is_leaving_and_cannot_be_stopped(thing) || creature_under_spell_effect(thing, CSAfF_Chicken)) continue;
+        const struct Room *work = get_room_creature_works_in(thing);
+        if (room_exists(work) && work->owner == dungeon->owner) continue;
+        const struct CreatureModelConfig *cfg = creature_stats_get_from_thing(thing);
+        if (!((cfg->job_primary | cfg->job_secondary) & job) || creature_will_reject_job(thing, job)) continue;
+        if (job == Job_TRAIN && (!creature_can_be_trained(thing) || !player_can_afford_to_train_creature(thing))) continue;
+        if (job == Job_RESEARCH && !creature_can_do_research(thing)) continue;
+        if (job == Job_MANUFACTURE && cfg->manufacture_value <= 0) continue;
+        if (job == Job_SCAVENGE)
+        {
+            if (!creature_can_do_scavenging(thing) || !player_can_afford_to_scavenge_creature(thing)) continue;
+            if (scavenge_candidate[thing->model] == 0)
+                scavenge_candidate[thing->model] = has_scavenging_candidate(thing, dungeon) ? 1 : -1;
+            if (scavenge_candidate[thing->model] < 0) continue;
+        }
+        demand += max(1, get_required_room_capacity_for_job(job, thing->model));
+        if (demand > spare) return demand;
+    }
+    return demand;
+}
+
+TbBool computer_room_needs_additional(struct Computer2 *comp, RoomKind kind)
+{
+    struct Dungeon *dungeon = comp->dungeon;
+    if (room_build_pending(comp, kind)) return false;
+    if (computer_check_room_available(comp, kind) != IAvail_Now) return false;
+    if (!dungeon_has_room(dungeon, kind)) return true;
+    if (room_role_matches(kind, RoRoF_FoodStorage))
+    {
+        long lairs = completed_room_count(comp, RoK_LAIR);
+        long gardens = completed_room_count(comp, kind);
+        // First hatchery follows the normal initial process; subsequent targets: 3, 5, 7... lairs.
+        return gardens < max(1, (lairs + 1) / 2);
+    }
+    int32_t total, used;
+    get_room_kind_total_and_used_capacity(dungeon, kind, &total, &used);
+    long spare = max(0, total - used);
+    if (room_role_matches(kind, RoRoF_LairStorage) || room_role_matches(kind, RoRoF_GoldStorage))
+        return total <= 0 || computer_get_room_kind_free_capacity(comp, kind) <= total / 10 + 1;
+    if (kind == RoK_LIBRARY || kind == RoK_TRAINING || kind == RoK_WORKSHOP || kind == RoK_SCAVENGER)
+    {
+        CreatureJob job = kind == RoK_LIBRARY ? Job_RESEARCH : kind == RoK_TRAINING ? Job_TRAIN :
+            kind == RoK_WORKSHOP ? Job_MANUFACTURE : Job_SCAVENGE;
+        if (worker_needed_in_dungeons_room_role(dungeon, get_room_role_for_job(job)) <= 0) return false;
+        if (kind == RoK_WORKSHOP)
+        {
+            int32_t stored;
+            get_room_kind_total_used_and_storage_capacity(dungeon, kind, &total, &used, &stored);
+            if (stored >= total && total > 0) return true;
+        }
+        return unmet_worker_capacity(dungeon, job, spare) > spare;
+    }
+    if (kind == RoK_PRISON || kind == RoK_TORTURE || kind == RoK_GRAVEYARD || kind == RoK_TEMPLE)
+    {
+        long demand = 0;
+        ThingClass cls = kind == RoK_GRAVEYARD ? TCls_DeadCreature : TCls_Creature;
+        for (long i = get_thing_class_list_head(cls), n = 0; i != 0 && n < THINGS_COUNT; ++n)
+        {
+            const struct Thing *thing = thing_get(i);
+            if (thing_is_invalid(thing)) break;
+            i = thing->next_of_class;
+            if (kind == RoK_GRAVEYARD)
+            {
+                if (!corpse_ready_for_collection(thing) || !room_has_local_pending_object(dungeon, thing)) continue;
+                ++demand;
+            }
+            else if (kind == RoK_PRISON)
+            {
+                if (!players_are_enemies(dungeon->owner, thing->owner) || !creature_is_being_unconscious(thing) ||
+                    !room_has_local_pending_object(dungeon, thing)) continue;
+                ++demand;
+            }
+            else if (kind == RoK_TORTURE)
+            {
+                const struct Room *room = get_room_thing_is_on(thing);
+                if (!room_exists(room) || room->owner != dungeon->owner || !room_role_matches(room->kind, RoRoF_Prison) ||
+                    !creature_is_kept_in_prison(thing) || thing->owner == dungeon->owner || get_creature_health_permil(thing) <= 500) continue;
+                ++demand;
+            }
+            else
+            {
+                if (thing->owner != dungeon->owner || creature_is_kept_in_custody(thing) || creature_is_dying(thing)) continue;
+                const struct Room *room = get_room_creature_works_in(thing);
+                if (room_exists(room) && room->owner == dungeon->owner && room->kind == kind) continue;
+                if (!anger_is_creature_angry(thing) && !creature_under_spell_effect(thing, CSAfF_Disease)) continue;
+                if (creature_will_reject_job(thing, Job_TEMPLE_PRAY)) continue;
+                demand += max(1, get_required_room_capacity_for_job(Job_TEMPLE_PRAY, thing->model));
+            }
+            if (demand > spare) return true;
+        }
+        return false;
+    }
+    // Keep the normal policy for barracks, guard posts and any other room type.
+    long free_capacity = computer_get_room_kind_free_capacity(comp, kind);
+    return free_capacity == 9999 || free_capacity <= total / 10 + 1;
+}
+
 long computer_check_any_room(struct Computer2 *comp, struct ComputerProcess *cproc)
 {
-    struct Dungeon* dungeon = comp->dungeon;
     ItemAvailability is_avail = computer_check_room_available(comp, cproc->process_configuration_value_4);
     if (is_avail != IAvail_Now)
     {
@@ -365,31 +567,8 @@ long computer_check_any_room(struct Computer2 *comp, struct ComputerProcess *cpr
         SYNCDBG(19,"Not building \"%s\" because already doing %d build tasks",room_code_name(cproc->process_configuration_value_4),(int)num_build_tasks);
         return CProcRet_Wait;
     }
-    int32_t used_capacity;
-    int32_t total_capacity;
-    get_room_kind_total_and_used_capacity(dungeon, cproc->process_configuration_value_4, &total_capacity, &used_capacity);
-    if (total_capacity <= 0) {
-        SYNCDBG(8,"Need \"%s\" because do not have any",room_code_name(cproc->process_configuration_value_4));
+    if (computer_room_needs_additional(comp, cproc->process_configuration_value_4))
         return CProcRet_Continue;
-    }
-    long free_capacity = computer_get_room_kind_free_capacity(comp, cproc->process_configuration_value_4);
-    if (free_capacity == 9999)
-    {
-        if(!room_role_matches(cproc->process_configuration_value_4, RoRoF_FoodStorage)) {
-            SYNCDBG(8,"Need \"%s\" because of undetermined capacity",room_code_name(cproc->process_configuration_value_4));
-            return CProcRet_Continue;
-        }
-    } else
-    {
-        // The "+1" is to better handle cases when the existing room is very small (capacity lower than 10)
-        // On higher capacities it doesn't make much difference, but highly increases chance
-        // of building new room if existing capacity is low.
-        if (free_capacity <= 10*total_capacity/100 + 1) {
-            SYNCDBG(8,"Need \"%s\" because of low free capacity",room_code_name(cproc->process_configuration_value_4));
-            return CProcRet_Continue;
-        }
-    }
-    SYNCDBG(9,"Not building \"%s\" because free capacity is %d/%d",room_code_name(cproc->process_configuration_value_4),(int)free_capacity, (int)total_capacity);
     return CProcRet_Wait;
 }
 

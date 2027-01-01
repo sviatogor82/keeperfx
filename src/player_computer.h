@@ -520,6 +520,7 @@ struct ComputerTask *get_task_in_progress(struct Computer2 *comp, ComputerTaskTy
 struct ComputerTask *get_task_in_progress_in_list(const struct Computer2 *comp, const ComputerTaskType *ttypes);
 TbBool is_task_in_progress(struct Computer2 *comp, ComputerTaskType ttype);
 TbBool is_task_in_progress_using_hand(struct Computer2 *comp);
+void computer_process_lair_conflicts(struct Computer2 *comp);
 TbBool computer_task_invalid(const struct ComputerTask *ctask);
 TbBool remove_task(struct Computer2 *comp, struct ComputerTask *ctask);
 void shut_down_task_process(struct Computer2 *comp, struct ComputerTask *ctask);
@@ -548,6 +549,7 @@ int computer_count_exposed_valuable_faces(PlayerNumber owner, MapSlabCoord x, Ma
 long computer_check_no_imps(struct Computer2 *comp, struct ComputerCheck *check);
 long computer_get_room_role_total_capacity(struct Computer2 *comp, RoomRole rrole);
 long computer_get_room_kind_free_capacity(struct Computer2 *comp, RoomKind room_kind);
+TbBool computer_room_needs_additional(struct Computer2 *comp, RoomKind kind);
 TbBool computer_finds_nearest_room_to_pos(struct Computer2 *comp, struct Room **retroom, struct Coord3d *nearpos);
 long process_tasks(struct Computer2 *comp);
 long computer_check_any_room(struct Computer2* comp, struct ComputerProcess* cproc);

@@ -897,7 +897,11 @@ long computer_pick_training_or_scavenging_creatures_and_place_on_room(struct Com
       // Per creature code
       if (creature_is_training(thing) || creature_is_scavengering(thing)) // originally, only CrSt_Training and CrSt_Scavengering were accepted
       {
-        if (!create_task_move_creature_to_subtile(comp, thing, room->central_stl_x, room->central_stl_y, CrSt_CreatureDoingNothing))
+        const struct Room *target = get_room_of_given_role_for_thing(thing, comp->dungeon, RoRoF_LairStorage,
+            get_required_room_capacity_for_job(Job_TAKE_SLEEP, thing->model));
+        MapSubtlCoord x = room_exists(target) ? target->central_stl_x : comp->dungeon->essential_pos.x.stl.num;
+        MapSubtlCoord y = room_exists(target) ? target->central_stl_y : comp->dungeon->essential_pos.y.stl.num;
+        if (!create_task_move_creature_to_subtile(comp, thing, x, y, CrSt_CreatureDoingNothing))
           break;
         new_tasks++;
         if (new_tasks >= tasks_limit)
@@ -1683,6 +1687,7 @@ void process_computer_player2(PlayerNumber plyr_idx)
     if (comp->tasks_did <= 0) {
         return;
     }
+    computer_process_lair_conflicts(comp);
     // Stagger bulk mining orders between keepers. Do not skip other AI checks.
     if ((get_gameturn() + (unsigned int)plyr_idx) % EXPOSED_GOLD_CHECK_INTERVAL == 0)
         computer_mark_exposed_gold(comp);

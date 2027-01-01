@@ -36,6 +36,8 @@ extern "C" {
 #pragma pack()
 /******************************************************************************/
 long calculate_free_lair_space(struct Dungeon * dungeon);
+TbBool lair_models_are_incompatible(ThingModel first, ThingModel second);
+TbBool room_has_incompatible_lair_models(const struct Room *room, ThingModel model);
 TbBool creature_model_is_lair_enemy(const short lair_enemy[LAIR_ENEMY_MAX], short crmodel);
 struct Room *get_best_new_lair_for_creature(struct Thing *thing);
 void count_lair_occupants_on_slab(struct Room *room,MapSlabCoord slb_x, MapSlabCoord slb_y);

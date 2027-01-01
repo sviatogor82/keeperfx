@@ -497,60 +497,41 @@ long computer_event_attack_magic_foe(struct Computer2 *comp, struct ComputerEven
 
 long computer_event_check_rooms_full(struct Computer2 *comp, struct ComputerEvent *cevent)
 {
-    SYNCDBG(18,"Starting");
     long ret = CTaskRet_Unk4;
-    TbBool emergency_state = computer_player_in_emergency_state(comp);
-    for (struct ValidRooms* bldroom = valid_rooms_to_build; bldroom->rkind > 0; bldroom++)
+    TbBool emergency = computer_player_in_emergency_state(comp);
+    for (struct ValidRooms *bldroom = valid_rooms_to_build; bldroom->rkind > 0; ++bldroom)
     {
-        if (computer_get_room_kind_free_capacity(comp, bldroom->rkind) > 0) {
-            continue;
-        }
-        struct RoomConfigStats* roomst = get_room_kind_stats(bldroom->rkind);
-        int tiles = get_room_slabs_count(comp->dungeon->owner,bldroom->rkind);
-        if ((tiles >= cevent->tertiary_parameter) && !(cevent->tertiary_parameter == 0)) // Room has reached the preconfigured maximum size
+        RoomKind kind = bldroom->rkind;
+        const struct RoomConfigStats *roomst = get_room_kind_stats(kind);
+        if (!dungeon_has_room(comp->dungeon, kind)) continue;
+        if (kind == RoK_BARRACKS || kind == RoK_GUARDPOST)
         {
-            SYNCDBG(8,"Player %d reached maximum size %d for %s",(int)comp->dungeon->owner,tiles,room_code_name(bldroom->rkind));
-            if (room_role_matches(bldroom->rkind, RoRoF_CratesManufctr))
-            {
-                struct Dungeon* dungeon = comp->dungeon;
-                int32_t used_capacity;
-                int32_t total_capacity;
-                int32_t storaged_capacity;
-                get_room_kind_total_used_and_storage_capacity(dungeon, bldroom->rkind, &total_capacity, &used_capacity, &storaged_capacity);
-                if ((cevent->secondary_parameter != 0) && (storaged_capacity > (used_capacity * cevent->secondary_parameter / 100)))
-                {
-                    if (!is_task_in_progress(comp, CTT_SellTrapsAndDoors))
-                    {
-                        create_task_sell_traps_and_doors(comp, storaged_capacity/3*2 ,100000,false);
-                        SYNCDBG(8,"Player %d to sell crates to free up space in %s",(int)comp->dungeon->owner,room_code_name(bldroom->rkind));
-                    }
-                }
-            }
-            continue;
-        } else
-        {
-            if (emergency_state && ((roomst->flags & RoCFlg_BuildTillBroke) == 0)) {
-                continue;
-            }
-            SYNCDBG(8,"Player %d needs %s",(int)comp->dungeon->owner,room_code_name(bldroom->rkind));
-            // Find the corresponding build process and mark it as needed
-            for (long i = 0; i <= COMPUTER_PROCESSES_COUNT; i++)
-            {
-                struct ComputerProcess* cproc = &comp->processes[i];
-                if (flag_is_set(cproc->flags, ComProc_ListEnd))
-                    break;
-                if (cproc->parent == bldroom->process_idx)
-                {
-                    SYNCDBG(8,"Player %d will allow process \"%s\"",(int)comp->dungeon->owner,cproc->name);
-                    ret = CTaskRet_Unk1;
-                    reactivate_build_process(comp, bldroom->rkind);
-                }
-            }
+            if (computer_get_room_kind_free_capacity(comp, kind) > 0) continue;
+            if (cevent->tertiary_parameter != 0 && get_room_slabs_count(comp->dungeon->owner, kind) >= cevent->tertiary_parameter) continue;
         }
+        else
+        {
+            TbBool need = computer_room_needs_additional(comp, kind);
+            // Retain the legacy crate liquidation fallback, but do not use the
+            // old slab ceiling to block construction of additional workshops.
+            if (kind == RoK_WORKSHOP && (!need || emergency) &&
+                cevent->tertiary_parameter != 0 && cevent->secondary_parameter != 0 &&
+                get_room_slabs_count(comp->dungeon->owner, kind) >= cevent->tertiary_parameter &&
+                computer_get_room_kind_free_capacity(comp, kind) <= 0)
+            {
+                int32_t total, used, stored;
+                get_room_kind_total_used_and_storage_capacity(comp->dungeon, kind, &total, &used, &stored);
+                if (stored > (used * cevent->secondary_parameter / 100) &&
+                    !is_task_in_progress(comp, CTT_SellTrapsAndDoors))
+                    create_task_sell_traps_and_doors(comp, stored / 3 * 2, 100000, false);
+            }
+            if (!need) continue;
+        }
+        if (emergency && !(roomst->flags & RoCFlg_BuildTillBroke)) continue;
+        if (reactivate_build_process(comp, kind)) ret = CTaskRet_Unk1;
     }
     return ret;
 }
-
 long computer_event_attack_door(struct Computer2* comp, struct ComputerEvent* cevent, struct Event* event)
 {
     SYNCDBG(18, "Starting for %s", cevent->name);

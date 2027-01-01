@@ -101,6 +101,14 @@ enum CreatureControlMoodFlags {
     CCMoo_Livid         = 0x02,
 };
 
+/* fight_til_death is a byte, historically tested only for zero/nonzero.
+ * Distinguish lair arguments from other fights without altering save layout. */
+enum CreatureFightTilDeath {
+    FightTilDeath_None = 0,
+    FightTilDeath_Ordinary = 1,
+    FightTilDeath_LairConflict = 2,
+};
+
 enum CreatureCombatFlags {
     CmbtF_Melee         = 0x01,
     CmbtF_Ranged        = 0x02,

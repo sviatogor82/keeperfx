@@ -42,10 +42,12 @@
 #include "magic_powers.h"
 #include "thing_traps.h"
 #include "thing_physics.h"
+#include "thing_navigate.h"
 #include "thing_effects.h"
 #include "player_instances.h"
 #include "player_utils.h"
 #include "room_jobs.h"
+#include "room_lair.h"
 #include "room_workshop.h"
 
 #include "dungeon_data.h"
@@ -1340,6 +1342,7 @@ long task_check_room_dug(struct Computer2 *comp, struct ComputerTask *ctask)
         message_add_fmt(MsgType_Player, comp->dungeon->owner, "Now I can place the %s.",get_string(roomst->name_stridx));
     }
     ctask->ttype = CTT_PlaceRoom;
+    ctask->created_turn = get_gameturn();
     setup_computer_dig_room(&ctask->dig, &ctask->new_room_pos, ctask->create_room.area);
     return CTaskRet_Unk1;
 }
@@ -1360,6 +1363,51 @@ void shut_down_task_process(struct Computer2 *comp, struct ComputerTask *ctask)
     if (!computer_task_invalid(ctask)) {
         remove_task(comp, ctask);
     }
+}
+
+/* The task may grow its own newly-created room, but never a pre-existing room.
+ * All four edge neighbours are checked (diagonal adjacency does not merge rooms). */
+static TbBool separate_room_tile(PlayerNumber owner, RoomKind kind, MapSubtlCoord x, MapSubtlCoord y, RoomIndex own_new_room)
+{
+    const int sx = subtile_slab(x), sy = subtile_slab(y);
+    if (!subtile_has_slab(x,y)) return false;
+    const struct Room *current = subtile_room_get(x,y);
+    if (room_exists(current)) return false;
+    static const int dx[4] = {0, 1, 0, -1}, dy[4] = {-1, 0, 1, 0};
+    TbBool touches_own_room = false;
+    for (int k = 0; k < 4; ++k)
+    {
+        int nx = sx + dx[k], ny = sy + dy[k];
+        if (nx < 0 || ny < 0 || nx >= game.map_tiles_x || ny >= game.map_tiles_y) continue;
+        const struct Room *r = slab_room_get(nx,ny);
+        if (room_exists(r) && r->owner == owner && r->kind == kind)
+        {
+            if (r->index != own_new_room) return false;
+            touches_own_room = true;
+        }
+    }
+    return own_new_room == 0 || touches_own_room;
+}
+
+static TbBool separate_room_footprint(PlayerNumber owner, RoomKind kind, int x, int y, long area)
+{
+    // Same sequence as the room dig/place spiral, starting at its centre.
+    long checked = 0;
+    int length = 0, direction = 0;
+    for (int turn = 0; checked < area; ++turn)
+    {
+        if (turn & 1) ++length;
+        for (int j = 0; j < length && checked < area; ++j)
+        {
+            if (x < 0 || y < 0 || x >= game.map_subtiles_x || y >= game.map_subtiles_y ||
+                !separate_room_tile(owner, kind, x, y, 0)) return false;
+            ++checked;
+            x += lookup[direction].delta_x;
+            y += lookup[direction].delta_y;
+        }
+        direction = (direction + 1) & 3;
+    }
+    return checked == area;
 }
 
 /** Place a room. */
@@ -1388,20 +1436,48 @@ long task_place_room(struct Computer2 *comp, struct ComputerTask *ctask)
     {
         if (ctask->dig.room.spiral.steps_remaining_before_turn > 0)
         {
+            RoomIndex own_new_room = 0;
+            if (ctask->dig.room.slabs_processed > 0)
+            {
+                const struct Room *anchor = subtile_room_get(ctask->new_room_pos.x.stl.num, ctask->new_room_pos.y.stl.num);
+                if (!room_exists(anchor) || anchor->owner != dungeon->owner || anchor->kind != rkind)
+                {
+                    restart_task_process(comp, ctask);
+                    return CTaskRet_Unk0;
+                }
+                own_new_room = anchor->index;
+            }
+            if (!separate_room_tile(dungeon->owner, rkind, stl_x, stl_y, own_new_room))
+            {
+                restart_task_process(comp, ctask);
+                return CTaskRet_Unk0;
+            }
             if (slab_has_trap_on(subtile_slab(stl_x), subtile_slab(stl_y))) {
                 if (try_game_action(comp, dungeon->owner, GA_SellTrap, 0, stl_x, stl_y, 1, 0) > Lb_OK)
                     return CTaskRet_Unk2; // Build this same slab on a later tick.
             }
-            if (can_build_room_at_slab(dungeon->owner, rkind, subtile_slab(stl_x), subtile_slab(stl_y)))
+            if (!can_build_room_at_slab(dungeon->owner, rkind, subtile_slab(stl_x), subtile_slab(stl_y)))
+            {
+                if ((GameTurnDelta)(get_gameturn() - ctask->created_turn) > COMPUTER_DIG_ROOM_TIMEOUT)
+                    restart_task_process(comp, ctask);
+                return CTaskRet_Unk0;
+            }
             {
                 if (try_game_action(comp, dungeon->owner, GA_PlaceRoom, 0, stl_x, stl_y, 1, rkind) > Lb_OK)
                 {
                     ctask->dig.room.slabs_processed++;
+                    ctask->created_turn = get_gameturn();
                     if (ctask->dig.room.slabs_processed >= ctask->dig.room.area)
                     {
                         shut_down_task_process(comp, ctask);
                         return CTaskRet_Unk1;
                     }
+                }
+                else
+                {
+                    if ((GameTurnDelta)(get_gameturn() - ctask->created_turn) > COMPUTER_DIG_ROOM_TIMEOUT)
+                        restart_task_process(comp, ctask);
+                    return CTaskRet_Unk0;
                 }
             }
             const struct MyLookup *lkp = &lookup[ctask->dig.room.spiral.forward_direction];
@@ -1672,7 +1748,7 @@ static TbBool other_build_here(struct Computer2 *comp, MapSubtlCoord stl_x, MapS
         return true;
     while ( 1 )
     {
-        char ttype = task->ttype;
+        char ttype = task->ttype == CTT_WaitForBridge ? task->ottype : task->ttype;
         if ( ttype == CTT_DigRoomPassage || ttype == CTT_DigRoom || ttype == CTT_CheckRoomDug || ttype == CTT_PlaceRoom )
         {
         MapSlabDelta current_long_edge_length = task->create_room.width;
@@ -1742,14 +1818,14 @@ struct ComputerTask * able_to_build_room(struct Computer2 *comp, struct Coord3d 
                 if ( perfect )
                 {
                     area_buildable = search_spiral(&dstpos, comp->dungeon->owner, area_total, check_for_perfect_buildable);
-                    if (area_buildable >= area_total) {
+                    if (area_buildable >= area_total && separate_room_footprint(dungeon->owner, rkind, stl_x, stl_y, width_slabs * height_slabs)) {
                         area_buildable = width_slabs * height_slabs;
                         break;
                     }
                 } else
                 {
                     area_buildable = search_spiral(&dstpos, comp->dungeon->owner, area_total, check_for_buildable);
-                    if (area_buildable >= area_total - area_total / 4) {
+                    if (area_buildable >= area_total - area_total / 4 && separate_room_footprint(dungeon->owner, rkind, stl_x, stl_y, area_buildable)) {
                         break;
                     }
                 }
@@ -3376,8 +3452,412 @@ long task_move_creature_to_room(struct Computer2 *comp, struct ComputerTask *cta
       return CTaskRet_Unk0;
 }
 
+
+/* Custom 1.35 RC2: active lair management. Negative repeat_num identifies
+ * an exclusive lair move and stores its destination room index. Ordinary
+ * MoveCreatureToPos tasks leave repeat_num zero. No save layout changes. */
+#define LAIR_FIGHT_CHECK_INTERVAL 4
+#define LAIR_RELOCATION_INTERVAL 64
+#define LAIR_RELOCATION_COOLDOWN 256
+
+static struct Thing *computer_valid_lair_totem(const struct Thing *thing)
+{
+    const struct CreatureControl *ctrl = creature_control_get_from_thing(thing);
+    if (creature_control_invalid(ctrl) || ctrl->lair_room_id == 0 || ctrl->lairtng_idx == 0)
+        return INVALID_THING;
+    struct Room *room = room_get(ctrl->lair_room_id);
+    struct Thing *bed = thing_get(ctrl->lairtng_idx);
+    if (!room_exists(room) || room->owner != thing->owner ||
+        !room_role_matches(room->kind, RoRoF_LairStorage) ||
+        !thing_exists(bed) || !thing_is_lair_totem(bed) ||
+        bed->owner != thing->owner || bed->lair.belongs_to != thing->index ||
+        get_room_thing_is_on(bed)->index != room->index)
+        return INVALID_THING;
+    return bed;
+}
+
+static TbBool computer_lair_has_conflict(const struct Thing *thing, const struct Room *room)
+{
+    if (!room_exists(room)) return false;
+    for (ThingModel model = 1; model < game.conf.crtr_conf.model_count; ++model)
+    {
+        /* A creature is not its own neighbour, even for self-hostile models. */
+        if (room->content_per_model[model] > (model == thing->model ? 1 : 0) &&
+            lair_models_are_incompatible(thing->model, model))
+            return true;
+    }
+    return false;
+}
+
+static TbBool computer_lair_drop_point(struct Computer2 *comp, struct Thing *thing,
+    const struct Room *room, const struct Coord3d *pos)
+{
+    if (!room_exists(room) || room->owner != comp->dungeon->owner ||
+        !room_role_matches(room->kind, RoRoF_LairStorage) ||
+        !subtile_has_slab(pos->x.stl.num, pos->y.stl.num) ||
+        subtile_room_get(pos->x.stl.num, pos->y.stl.num)->index != room->index ||
+        !can_drop_thing_here(pos->x.stl.num, pos->y.stl.num, thing->owner, 0) ||
+        is_dangerous_drop_subtile(pos->x.stl.num, pos->y.stl.num) ||
+        !can_place_thing_here(thing, pos->x.stl.num, pos->y.stl.num, thing->owner))
+        return false;
+    struct Coord3d floor = *pos;
+    floor.z.val = get_thing_height_at(thing, &floor);
+    return get_ceiling_height_above_thing_at(thing, &floor) > floor.z.val + thing->clipbox_size_z;
+}
+
+static TbBool computer_lair_pickable(struct Computer2 *comp, struct Thing *thing)
+{
+    return thing_exists(thing) && thing_is_creature(thing) && thing->owner == comp->dungeon->owner &&
+        !thing_is_picked_up(thing) && !flag_is_set(thing->alloc_flags, TAlF_IsControlled) &&
+        !creature_is_being_dropped(thing) && !creature_is_dying(thing) &&
+        !creature_is_being_unconscious(thing) && !creature_is_kept_in_custody(thing) &&
+        !creature_is_leaving_and_cannot_be_stopped(thing) &&
+        !creature_under_spell_effect(thing, CSAfF_Chicken) &&
+        can_thing_be_picked_up_by_player(thing, comp->dungeon->owner);
+}
+
+static TbBool computer_lair_return_position(struct Computer2 *comp, struct Thing *thing,
+    struct Coord3d *pos, TbBool check_route)
+{
+    struct Thing *bed = computer_valid_lair_totem(thing);
+    if (thing_is_invalid(bed)) return false;
+    struct Room *room = get_room_thing_is_on(bed);
+    *pos = bed->mappos;
+    if (!computer_lair_drop_point(comp, thing, room, pos)) return false;
+    /* Do not transfer creatures between isolated sectors of one dungeon. */
+    return !check_route || creature_can_navigate_to(thing, pos, NavRtF_Physical);
+}
+
+static TbBool computer_lair_accepts_sleep_job(const struct Thing *thing,
+    const struct Room *room, const struct Coord3d *pos)
+{
+    unsigned long flags = JoKF_AssignHumanDrop | JoKF_AssignAreaWithinRoom;
+    flags |= slab_is_area_inner_fill(subtile_slab(pos->x.stl.num), subtile_slab(pos->y.stl.num)) ?
+        JoKF_AssignOnAreaCenter : JoKF_AssignOnAreaBorder;
+    const struct CreatureModelConfig *cfg = creature_stats_get_from_thing(thing);
+    if (thing_is_creature_digger(thing))
+    {
+        CreatureJob job = get_job_for_room(room->kind, flags | JoKF_OwnedDiggers,
+            cfg->job_primary | cfg->job_secondary);
+        if (job != Job_NULL || creature_is_for_dungeon_diggers_list(thing)) return job == Job_TAKE_SLEEP;
+    }
+    return get_job_for_room(room->kind, flags | JoKF_OwnedCreatures,
+        cfg->job_primary | cfg->job_secondary) == Job_TAKE_SLEEP;
+}
+
+/* Beds are registered only when the drop/room-entry job completes. Count
+ * incoming residents too so a second move cannot reserve the same space or
+ * introduce an incompatible model while the first move is still landing. */
+static TbBool computer_lair_capacity_available(struct Computer2 *comp, const struct Thing *thing,
+    const struct Room *room)
+{
+    if (!room_has_enough_free_capacity_for_creature_job(room, thing, Job_TAKE_SLEEP) ||
+        room_has_incompatible_lair_models(room, thing->model)) return false;
+    long required = get_required_room_capacity_for_job(Job_TAKE_SLEEP, thing->model);
+    long available = room->total_capacity - room->used_capacity;
+    int idx = comp->dungeon->creatr_list_start;
+    for (unsigned int n = 0; idx != 0 && n < CREATURES_COUNT; ++n)
+    {
+        struct Thing *other = thing_get(idx);
+        if (!thing_exists(other) || !thing_is_creature(other)) break;
+        const struct CreatureControl *ctrl = creature_control_get_from_thing(other);
+        if (creature_control_invalid(ctrl)) break;
+        idx = ctrl->players_next_creature_idx;
+        if (other->index == thing->index || ctrl->lair_room_id == room->index || thing_is_picked_up(other)) continue;
+        CrtrStateId state = get_creature_state_besides_move(other);
+        if (state != CrSt_CreatureBeingDropped && state != CrSt_CreatureChangeLair &&
+            state != CrSt_CreatureAtChangedLair && state != CrSt_CreatureAtNewLair) continue;
+        if (get_room_thing_is_on(other)->index != room->index && ctrl->target_room_id != room->index) continue;
+        if (lair_models_are_incompatible(thing->model, other->model)) return false;
+        available -= get_required_room_capacity_for_job(Job_TAKE_SLEEP, other->model);
+        if (available < required) return false;
+    }
+    return available >= required;
+}
+
+static TbBool computer_lair_destination(struct Computer2 *comp, struct Thing *thing,
+    struct Room *room, struct Coord3d *pos)
+{
+    if (!room_exists(room) || room->owner != thing->owner ||
+        room->index == creature_control_get_from_thing(thing)->lair_room_id ||
+        !room_role_matches(room->kind, RoRoF_LairStorage) ||
+        !computer_lair_capacity_available(comp, thing, room)) return false;
+    if (find_reachable_room_position(thing, room, NavRtF_Physical, RoArC_ANY, INT32_MAX, pos) < 0)
+        return false;
+    return computer_lair_drop_point(comp, thing, room, pos) &&
+        computer_lair_accepts_sleep_job(thing, room, pos);
+}
+
+static TbBool computer_queue_lair_move(struct Computer2 *comp, struct Thing *thing,
+    const struct Coord3d *pos, RoomIndex room, TbBool return_home)
+{
+    struct ComputerTask *task = get_free_task(comp, 1);
+    if (computer_task_invalid(task)) return false;
+    task->ttype = CTT_MoveCreatureToPos;
+    task->move_to_pos.target_thing_idx = thing->index;
+    task->move_to_pos.target_pos = *pos;
+    task->move_to_pos.repeat_num = -(int32_t)room;
+    task->move_to_pos.target_state = return_home ? CrSt_CreatureGoingHomeToSleep : CrSt_CreatureChangeLair;
+    return true;
+}
+
+static TbBool computer_queue_lair_relocation(struct Computer2 *comp, struct Thing *thing)
+{
+    struct Thing *bed = computer_valid_lair_totem(thing);
+    if (thing_is_invalid(bed) || !creature_can_do_healing_sleep(thing) ||
+        creature_will_reject_job(thing, Job_TAKE_SLEEP) ||
+        !computer_lair_has_conflict(thing, get_room_thing_is_on(bed))) return false;
+    struct Room *best = INVALID_ROOM;
+    struct Coord3d best_pos;
+    long best_dist = INT32_MAX;
+    /* Prefer a nearby compatible room; an empty room is not required. */
+    for (RoomKind kind = 1; kind < game.conf.slab_conf.room_types_count; ++kind)
+    {
+        if (!room_role_matches(kind, RoRoF_LairStorage)) continue;
+        RoomIndex idx = comp->dungeon->room_list_start[kind];
+        for (unsigned int n = 0; idx != 0 && n < ROOMS_COUNT; ++n)
+        {
+            struct Room *room = room_get(idx);
+            if (!room_exists(room)) break;
+            idx = room->next_of_owner;
+            if (room->index == get_room_thing_is_on(bed)->index || room->owner != thing->owner ||
+                !room_has_enough_free_capacity_for_creature_job(room, thing, Job_TAKE_SLEEP) ||
+                room_has_incompatible_lair_models(room, thing->model)) continue;
+            long dist = grid_distance(thing->mappos.x.stl.num, thing->mappos.y.stl.num,
+                room->central_stl_x, room->central_stl_y);
+            if (dist >= best_dist) continue;
+            struct Coord3d pos;
+            if (computer_lair_destination(comp, thing, room, &pos))
+            {
+                best = room;
+                best_pos = pos;
+                best_dist = dist;
+            }
+        }
+    }
+    return room_exists(best) && computer_queue_lair_move(comp, thing, &best_pos, best->index, false);
+}
+
+/* Lair fights have an explicit origin marker. Old saves used a boolean;
+ * for those, require both creatures still in the initiating resident's room.
+ * Never intercept an enemy fight, even if the models are incompatible. */
+static struct Thing *computer_lair_fight_target(const struct Thing *resident)
+{
+    const struct CreatureControl *ctrl = creature_control_get_from_thing(resident);
+    if (creature_control_invalid(ctrl) || !ctrl->fight_til_death ||
+        !(ctrl->combat_flags & (CmbtF_Melee | CmbtF_Ranged | CmbtF_Waiting)) ||
+        thing_is_invalid(computer_valid_lair_totem(resident))) return INVALID_THING;
+    struct Thing *other = thing_get(ctrl->combat.battle_enemy_idx);
+    if (!thing_exists(other) || !thing_is_creature(other) || other->index == resident->index ||
+        other->owner != resident->owner || other->creation_turn != ctrl->combat.battle_enemy_crtn ||
+        !creature_model_is_lair_enemy(creature_stats_get_from_thing(resident)->lair_enemy, other->model))
+        return INVALID_THING;
+    if (ctrl->fight_til_death != FightTilDeath_LairConflict &&
+        (get_room_thing_is_on(resident)->index != ctrl->lair_room_id ||
+         get_room_thing_is_on(other)->index != ctrl->lair_room_id)) return INVALID_THING;
+    return other;
+}
+
+static TbBool computer_lair_intruder_is_fighting(struct Computer2 *comp, const struct Thing *thing)
+{
+    const struct CreatureControl *ctrl = creature_control_get_from_thing(thing);
+    int idx = comp->dungeon->creatr_list_start;
+    for (unsigned int n = 0; idx != 0 && n < CREATURES_COUNT; ++n)
+    {
+        struct Thing *resident = thing_get(idx);
+        if (!thing_exists(resident) || !thing_is_creature(resident)) break;
+        const struct CreatureControl *rc = creature_control_get_from_thing(resident);
+        if (creature_control_invalid(rc)) break;
+        idx = rc->players_next_creature_idx;
+        if (rc->lair_room_id != ctrl->lair_room_id && computer_lair_fight_target(resident) == thing)
+            return true;
+    }
+    return false;
+}
+
+static TbBool computer_lair_external_fight(const struct Thing *thing)
+{
+    const struct CreatureControl *ctrl = creature_control_get_from_thing(thing);
+    if (ctrl->combat_flags)
+    {
+        struct Thing *target = thing_get(ctrl->combat.battle_enemy_idx);
+        if (thing_exists(target) && target->creation_turn == ctrl->combat.battle_enemy_crtn &&
+            target->owner != thing->owner) return true;
+        if (ctrl->combat_flags & (CmbtF_DoorFight | CmbtF_ObjctFight)) return true;
+    }
+    for (int pass = 0; pass < 2; ++pass)
+    {
+        const ThingIndex *opponents = pass == 0 ? ctrl->opponents_melee : ctrl->opponents_ranged;
+        const int count = pass == 0 ? COMBAT_MELEE_OPPONENTS_LIMIT : COMBAT_RANGED_OPPONENTS_LIMIT;
+        for (int i = 0; i < count; ++i)
+        {
+            struct Thing *enemy = thing_get(opponents[i]);
+            if (!thing_exists(enemy) || !thing_is_creature(enemy) || enemy->owner == thing->owner) continue;
+            const struct CreatureControl *ec = creature_control_get_from_thing(enemy);
+            if (!creature_control_invalid(ec) && ec->combat_flags && ec->combat.battle_enemy_idx == thing->index &&
+                ec->combat.battle_enemy_crtn == thing->creation_turn) return true;
+        }
+    }
+    return false;
+}
+
+/* Validate a dedicated move both before pickup and before drop. No generic
+ * nearby-tile substitution is allowed on the successful lair path. */
+static TbBool computer_lair_move_valid(struct Computer2 *comp, struct Thing *thing,
+    const struct ComputerTask *task, TbBool held)
+{
+    if (!thing_exists(thing) || !thing_is_creature(thing) || thing->owner != comp->dungeon->owner ||
+        thing->creation_turn > task->created_turn || creature_is_dying(thing)) return false;
+    struct Room *room = room_get(-task->move_to_pos.repeat_num);
+    if (!computer_lair_drop_point(comp, thing, room, &task->move_to_pos.target_pos)) return false;
+    struct Thing *bed = computer_valid_lair_totem(thing);
+    if (thing_is_invalid(bed)) return false;
+    if (task->move_to_pos.target_state == CrSt_CreatureGoingHomeToSleep)
+    {
+        if (get_room_thing_is_on(bed)->index != room->index ||
+            bed->mappos.x.stl.num != task->move_to_pos.target_pos.x.stl.num ||
+            bed->mappos.y.stl.num != task->move_to_pos.target_pos.y.stl.num ||
+            (!held && !computer_lair_intruder_is_fighting(comp, thing))) return false;
+    }
+    else
+    {
+        if (get_room_thing_is_on(bed)->index == room->index ||
+            !creature_can_do_healing_sleep(thing) || creature_will_reject_job(thing, Job_TAKE_SLEEP) ||
+            creature_under_spell_effect(thing, CSAfF_Chicken) ||
+            !computer_lair_has_conflict(thing, get_room_thing_is_on(bed)) ||
+            !computer_lair_capacity_available(comp, thing, room) ||
+            !computer_lair_accepts_sleep_job(thing, room, &task->move_to_pos.target_pos)) return false;
+    }
+    if (!held)
+    {
+        struct Coord3d pos = task->move_to_pos.target_pos;
+        return computer_lair_pickable(comp, thing) && !computer_lair_external_fight(thing) &&
+            creature_can_navigate_to(thing, &pos, NavRtF_Physical);
+    }
+    return true;
+}
+
+static long task_move_creature_for_lair(struct Computer2 *comp, struct ComputerTask *task)
+{
+    struct Thing *thing = thing_get(task->move_to_pos.target_thing_idx);
+    if (comp->held_thing_idx != 0)
+    {
+        if (comp->held_thing_idx != task->move_to_pos.target_thing_idx) return CTaskRet_Unk0;
+        if (computer_lair_move_valid(comp, thing, task, true))
+        {
+            struct Coord3d pos = task->move_to_pos.target_pos;
+            if (computer_dump_held_things_on_map(comp, thing, &pos, task->move_to_pos.target_state))
+            {
+                remove_task(comp, task);
+                return CTaskRet_Unk2;
+            }
+        }
+        /* Room destroyed, filled or captured since pickup: return to the
+         * existing bed if possible, otherwise use the normal safe fallback. */
+        struct Coord3d pos;
+        if (thing_exists(thing) && thing_is_creature(thing) && thing->owner == comp->dungeon->owner &&
+            computer_lair_return_position(comp, thing, &pos, false) &&
+            computer_dump_held_things_on_map(comp, thing, &pos, CrSt_CreatureGoingHomeToSleep))
+        {
+            remove_task(comp, task);
+            return CTaskRet_Unk2;
+        }
+        if (thing_exists(thing))
+        {
+            pos = thing->mappos;
+            if (!computer_dump_held_things_on_map(comp, thing, &pos, CrSt_Unused))
+                computer_force_dump_held_things_on_map(comp, &comp->dungeon->essential_pos);
+        }
+        else comp->held_thing_idx = 0;
+        remove_task(comp, task);
+        return CTaskRet_Unk0;
+    }
+    if (computer_lair_move_valid(comp, thing, task, false))
+    {
+        struct Coord3d pos = task->move_to_pos.target_pos;
+        if (computer_place_thing_in_power_hand(comp, thing, &pos)) return CTaskRet_Unk2;
+    }
+    remove_task(comp, task);
+    return CTaskRet_Unk0;
+}
+
+void computer_process_lair_conflicts(struct Computer2 *comp)
+{
+    if (comp->tasks_did <= 0 || comp->dungeon->owner == PLAYER_GOOD) return;
+    /* Finish our own hand operation before any other check uses the budget. */
+    for (long idx = comp->task_idx, n = 0; idx > 0 && idx < COMPUTER_TASKS_COUNT && n < COMPUTER_TASKS_COUNT; ++n)
+    {
+        struct ComputerTask *task = get_computer_task(idx);
+        if (flag_is_set(task->flags, ComTsk_Unkn0001) &&
+            task->ttype == CTT_MoveCreatureToPos && task->move_to_pos.repeat_num < 0)
+        {
+            task_move_creature_for_lair(comp, task);
+            return;
+        }
+        idx = task->next_task;
+    }
+    const GameTurn turn = get_gameturn();
+    const unsigned int phase = turn + comp->dungeon->owner;
+    if (phase % LAIR_FIGHT_CHECK_INTERVAL != 0 || comp->held_thing_idx ||
+        !computer_able_to_use_power(comp, PwrK_HAND, 1, 1)) return;
+    TbBool relocate = phase % LAIR_RELOCATION_INTERVAL == 0 && !is_task_in_progress_using_hand(comp);
+    /* Resolve fights before peaceful relocations. Walk only this keeper's list. */
+    for (int pass = 0; pass < (relocate ? 2 : 1); ++pass)
+    {
+        unsigned int probes = 0;
+        int idx = comp->dungeon->creatr_list_start;
+        for (unsigned int n = 0; idx != 0 && n < CREATURES_COUNT; ++n)
+        {
+            struct Thing *thing = thing_get(idx);
+            if (!thing_exists(thing) || !thing_is_creature(thing)) break;
+            const struct CreatureControl *ctrl = creature_control_get_from_thing(thing);
+            if (creature_control_invalid(ctrl)) break;
+            idx = ctrl->players_next_creature_idx;
+            if (pass == 0)
+            {
+                struct Thing *other = computer_lair_fight_target(thing);
+                if (thing_is_invalid(other) || !computer_lair_pickable(comp, other) ||
+                    computer_lair_external_fight(other)) continue;
+                struct Thing *other_bed = computer_valid_lair_totem(other);
+                if (thing_is_invalid(other_bed)) continue;
+                if (get_room_thing_is_on(other_bed)->index != ctrl->lair_room_id)
+                {
+                    struct Coord3d pos;
+                    if (computer_lair_return_position(comp, other, &pos, true) &&
+                        computer_queue_lair_move(comp, other, &pos, get_room_thing_is_on(other_bed)->index, true)) return;
+                }
+                else
+                {
+                    /* Both are residents: moving either one to its existing
+                     * bed cannot resolve the conflict. Find a separate room. */
+                    if (phase % 32 != 0 || probes >= 2) continue;
+                    ++probes;
+                    if (computer_queue_lair_relocation(comp, other)) return;
+                    if (computer_lair_pickable(comp, thing) && !computer_lair_external_fight(thing) &&
+                        computer_queue_lair_relocation(comp, thing)) return;
+                }
+            }
+            else
+            {
+                CrtrStateId state = get_creature_state_besides_move(thing);
+                if (ctrl->combat_flags || ctrl->opponents_melee_count || ctrl->opponents_ranged_count ||
+                    state == CrSt_CreatureChangeLair || state == CrSt_CreatureAtChangedLair || state == CrSt_CreatureAtNewLair ||
+                    (ctrl->dropped_turn != 0 && (GameTurnDelta)(turn - ctrl->dropped_turn) < LAIR_RELOCATION_COOLDOWN) ||
+                    ((thing->index + phase / LAIR_RELOCATION_INTERVAL) & 3) != 0) continue;
+                struct Thing *bed = computer_valid_lair_totem(thing);
+                if (thing_is_invalid(bed) || !computer_lair_has_conflict(thing, get_room_thing_is_on(bed)) ||
+                    !computer_lair_pickable(comp, thing)) continue;
+                if (computer_queue_lair_relocation(comp, thing)) return;
+                if (++probes >= 8) break; // Bound failed path/room searches per maintenance tick.
+            }
+        }
+    }
+}
+
 long task_move_creature_to_pos(struct Computer2 *comp, struct ComputerTask *ctask)
 {
+    if (ctask->move_to_pos.repeat_num < 0)
+        return task_move_creature_for_lair(comp, ctask);
     struct Dungeon *dungeon;
     SYNCDBG(19,"Starting");
     dungeon = comp->dungeon;

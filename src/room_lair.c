@@ -182,6 +182,26 @@ TbBool creature_model_is_hostile_towards(const ThingModel hostile_towards[CREATU
     return false;
 }
 
+TbBool lair_models_are_incompatible(ThingModel first, ThingModel second)
+{
+    if (first <= 0 || second <= 0 || first >= game.conf.crtr_conf.model_count || second >= game.conf.crtr_conf.model_count)
+        return false;
+    const struct CreatureModelConfig *a = creature_stats_get(first);
+    const struct CreatureModelConfig *b = creature_stats_get(second);
+    return creature_model_is_lair_enemy(a->lair_enemy, second) ||
+        creature_model_is_lair_enemy(b->lair_enemy, first) ||
+        creature_model_is_hostile_towards(a->hostile_towards, second) ||
+        creature_model_is_hostile_towards(b->hostile_towards, first);
+}
+
+TbBool room_has_incompatible_lair_models(const struct Room *room, ThingModel model)
+{
+    for (ThingModel other = 1; other < game.conf.crtr_conf.model_count; ++other)
+        if (room->content_per_model[other] > 0 && lair_models_are_incompatible(model, other))
+            return true;
+    return false;
+}
+
 struct Room *get_best_new_lair_for_creature(struct Thing *creatng)
 {
     struct Room *room;
@@ -221,7 +241,9 @@ struct Room *get_best_new_lair_for_creature(struct Thing *creatng)
                                 room_has_units_of_different_kind = true;
                             }
                             if (creature_model_is_lair_enemy(crconf->lair_enemy, model)
-                            || creature_model_is_hostile_towards(crconf->hostile_towards, model))
+                            || creature_model_is_hostile_towards(crconf->hostile_towards, model)
+                            || ((get_player(creatng->owner)->allocflags & PlaF_CompCtrl) &&
+                                lair_models_are_incompatible(creatng->model, model)))
                             {
                                 room_has_lair_enemy = true;
                             }

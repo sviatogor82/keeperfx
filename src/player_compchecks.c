@@ -1480,36 +1480,11 @@ TbBool computer_check_for_expand_room_kind(struct Computer2 *comp, struct Comput
 
 long computer_check_for_expand_room(struct Computer2 *comp, struct ComputerCheck * check)
 {
-    SYNCDBG(8,"Starting");
-    struct Dungeon* dungeon = comp->dungeon;
-    if (dungeon_invalid(dungeon) || !player_has_heart(dungeon->owner)) {
-        SYNCDBG(7,"Computer players %d dungeon in invalid or has no heart",(int)dungeon->owner);
-        return CTaskRet_Unk4;
-    }
-    long around_start = PLAYER_RANDOM(dungeon->owner, 119);
-    // Don't work when placing rooms; we could place in an area for room by mistake
-    if (is_task_in_progress(comp, CTT_PlaceRoom) || is_task_in_progress(comp, CTT_CheckRoomDug)) {
-        SYNCDBG(8,"No rooms expansion - colliding task already in progress");
-        return CTaskRet_Unk0;
-    }
-    if (computer_player_in_emergency_state(comp)) {
-        SYNCDBG(8,"No rooms expansion - emergency state");
-        return CTaskRet_Unk0;
-    }
-    if (get_computer_money_less_cost(comp) < dungeon->creatures_total_pay / 3) {
-        SYNCDBG(8,"No rooms expansion - not enough money buffer");
-        return CTaskRet_Unk0;
-    }
-    for (const struct ExpandRooms* expndroom = &expand_rooms[0]; expndroom->rkind != RoK_NONE; expndroom++)
-    {
-        if (computer_check_for_expand_room_kind(comp, check, expndroom->rkind, expndroom->max_slabs, around_start)) {
-            return CTaskRet_Unk1;
-        }
-    }
-    SYNCDBG(8, "No rooms found for expansion");
+    // Custom: finished rooms must retain their footprint. New rooms are separate tasks.
+    (void)comp;
+    (void)check;
     return CTaskRet_Unk0;
 }
-
 long computer_check_prison_tendency(struct Computer2* comp, struct ComputerCheck* check)
 {
     SYNCDBG(8, "Starting");

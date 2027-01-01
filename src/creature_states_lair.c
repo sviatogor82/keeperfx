@@ -221,6 +221,7 @@ long process_lair_enemy(struct Thing *thing, struct Room *room)
         return 0;
     if (!set_creature_in_combat_to_the_death(thing, enemytng, combat_factor))
         return 0;
+    cctrl->fight_til_death = FightTilDeath_LairConflict;
     return 1;
 }
 

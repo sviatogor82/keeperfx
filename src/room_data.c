@@ -24,6 +24,7 @@
 #include "bflib_math.h"
 #include "bflib_planar.h"
 #include "config_creature.h"
+#include "player_data.h"
 #include "power_specials.h"
 #include "room_garden.h"
 #include "room_graveyard.h"
@@ -2600,7 +2601,7 @@ long get_room_attractiveness_for_thing(const struct Dungeon *dungeon, const stru
     if ((rrole & (RoRoF_CrHealSleep|RoRoF_LairStorage)) != 0)
     {
         struct CreatureControl* cctrl = creature_control_get_from_thing(thing);
-        if (room->index == cctrl->lairtng_idx) {
+        if (room->index == cctrl->lair_room_id) {
             // A room where we already have a lair is a few times more attractive
             attractiveness += 64;
         } else {
@@ -2646,6 +2647,9 @@ long get_room_attractiveness_for_thing(const struct Dungeon *dungeon, const stru
 struct Room *get_room_of_given_role_for_thing(const struct Thing *thing, const struct Dungeon *dungeon, RoomRole rrole, int needed_capacity)
 {
     long retdist = INT32_MAX;
+    int best_lair_rank = -1;
+    const TbBool ai_lair = (rrole & (RoRoF_LairStorage | RoRoF_CrHealSleep)) &&
+        thing_is_creature(thing) && (get_player(dungeon->owner)->allocflags & PlaF_CompCtrl);
     struct Room* retroom = INVALID_ROOM;
     for (RoomKind rkind = 0; rkind < game.conf.slab_conf.room_types_count; rkind++)
     {
@@ -2664,13 +2668,28 @@ struct Room *get_room_of_given_role_for_thing(const struct Thing *thing, const s
             }
             i = room->next_of_owner;
             // Per-room code
+            int rank = 0;
+            if (ai_lair && room_role_matches(room->kind, RoRoF_LairStorage))
+            {
+                const struct CreatureControl *cctrl = creature_control_get_from_thing(thing);
+                if (room->index == cctrl->lair_room_id && cctrl->lairtng_idx != 0)
+                    rank = 2; // No forced resettlement of existing occupants.
+                else
+                {
+                    if (!room_has_enough_free_capacity_for_creature_job(room, thing, Job_TAKE_SLEEP))
+                        rank = -1;
+                    else
+                        rank = room_has_incompatible_lair_models(room, thing->model) ? 0 : 1;
+                }
+            }
             long attractiveness = get_room_attractiveness_for_thing(dungeon, room, thing, rrole & get_room_roles(room->kind), needed_capacity);
-            if (attractiveness > 0)
+            if (rank >= 0 && attractiveness > 0)
             {
                 long dist = grid_distance(thing->mappos.x.stl.num, thing->mappos.y.stl.num, room->central_stl_x, room->central_stl_y);
                 dist = (dist*128)/attractiveness;
-                if (retdist > dist)
+                if (rank > best_lair_rank || (rank == best_lair_rank && retdist > dist))
                 {
+                    best_lair_rank = rank;
                     retdist = dist;
                     retroom = room;
                 }
