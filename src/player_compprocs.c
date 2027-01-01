@@ -258,9 +258,8 @@ long count_no_room_build_tasks(const struct Computer2 *comp)
         // Per-task code
         if (flag_is_set(ctask->flags, ComTsk_Unkn0001))
         {
-            unsigned char ttype = ctask->ttype;
             if (is_room_build_task(ctask)) {
-                SYNCDBG(9,"Task %d is matching, type %d, building %s",(int)i,(int)ttype,room_code_name(ctask->rkind));
+                SYNCDBG(9,"Task %d is matching, type %d, building %s",(int)i,(int)ctask->ttype,room_code_name(ctask->rkind));
                 count++;
             }
         }
