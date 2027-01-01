@@ -45,6 +45,7 @@ enum WallHugSideState {
 /******************************************************************************/
 
 /******************************************************************************/
+TbBool good_digger_own_fortification(const struct Thing *creatng, const struct SlabMap *slb);
 long slab_wall_hug_route(struct Thing *thing, struct Coord3d *pos, long max_val);
 long get_next_position_and_angle_required_to_tunnel_creature_to(struct Thing *creatng, struct Coord3d *pos, PlayerBitFlags crt_owner_flags);
 SubtlCodedCoords dig_to_position(PlayerNumber plyr_idx, MapSubtlCoord basestl_x, MapSubtlCoord basestl_y, SmallAroundIndex direction_around, TbBool revside, TbBool (*blocked)(MapSubtlCoord, MapSubtlCoord, PlayerNumber));

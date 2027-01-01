@@ -683,6 +683,8 @@ long instf_dig(struct Thing *creatng, int32_t *param)
     stl_x = stl_num_decode_x(cctrl->digger.task_stl);
     stl_y = stl_num_decode_y(cctrl->digger.task_stl);
     struct SlabMap* slb = get_slabmap_for_subtile(stl_x, stl_y);
+    if (good_digger_own_fortification(creatng, slb))
+        return 0;
     if (slabmap_block_invalid(slb)) {
         return 0;
     }
@@ -870,6 +872,8 @@ long instf_damage_wall(struct Thing *creatng, int32_t *param)
     }
     struct Coord3d pos = creatng->mappos;
     struct SlabMap* slb = get_slabmap_for_subtile(stl_x, stl_y);
+    if (good_digger_own_fortification(creatng, slb))
+        return 0;
     if (slb->health > 2)
     {
         create_effect(&pos, TngEff_RockChips, creatng->owner);
@@ -1147,6 +1151,8 @@ long instf_tunnel(struct Thing *creatng, int32_t *param)
     MapSubtlCoord stl_x = stl_num_decode_x(cctrl->navi.first_colliding_block);
     MapSubtlCoord stl_y = stl_num_decode_y(cctrl->navi.first_colliding_block);
     struct SlabMap* slb = get_slabmap_for_subtile(stl_x, stl_y);
+    if (good_digger_own_fortification(creatng, slb))
+        return 0;
     if (slabmap_block_invalid(slb)) {
         return 0;
     }

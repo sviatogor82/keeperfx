@@ -2105,9 +2105,7 @@ ToolDigResult tool_dig_to_pos2_f(struct Computer2 * comp, struct ComputerDig * c
 {
     struct Dungeon *dungeon;
     struct SlabMap *slb;
-    struct SlabMap *slbw;
     struct Map *mapblk;
-    struct Map *mapblkw;
     MapSubtlCoord gldstl_x;
     MapSubtlCoord gldstl_y;
     MapSubtlCoord digstl_x;
@@ -2253,45 +2251,25 @@ ToolDigResult tool_dig_to_pos2_f(struct Computer2 * comp, struct ComputerDig * c
             stl_num = get_subtile_number_at_slab_center(digslb_x,digslb_y);
             if ((find_from_task_list(dungeon->owner, stl_num) < 0) && (!simulation))
             {
-                // A wall spell uses its own result, not the bridge-wait result.
+                // Check castability before choosing a wall; allied walls must
+                // never consume a cast attempt or hide another valid candidate.
                 if (!(digflags & ToolDig_AttackRoute) && computer_able_to_use_power(comp, PwrK_DESTRWALLS, 3, 1))
                 {
-                    mapblkw = get_map_block_at(digstl_x, digstl_y-3);
-                    slbw = get_slabmap_block(digslb_x, digslb_y-1);
-                    if(((mapblkw->flags & SlbAtFlg_Filled) >= 1) && (slabmap_owner(slbw) != dungeon->owner))
+                    static const int offsets[4][2] = {{0,-3},{0,3},{-3,0},{3,0}};
+                    for (int i = 0; i < 4; ++i)
                     {
-                        if (magic_use_available_power_on_subtile(dungeon->owner, PwrK_DESTRWALLS, 3, digstl_x, digstl_y-3, PwCast_Unrevealed, PwMod_Default) > Lb_OK)
+                        MapSubtlCoord x = digstl_x + offsets[i][0];
+                        MapSubtlCoord y = digstl_y + offsets[i][1];
+                        if (!subtile_has_slab(x, y))
+                            continue;
+                        const struct Map *wallmap = get_map_block_at(x, y);
+                        const struct SlabMap *wall = get_slabmap_for_subtile(x, y);
+                        if (!(wallmap->flags & SlbAtFlg_Filled) || slabmap_owner(wall) == dungeon->owner)
+                            continue;
+                        if (!can_cast_power_at_xy(dungeon->owner, PwrK_DESTRWALLS, x, y, PwCast_Unrevealed))
+                            continue;
+                        if (magic_use_available_power_on_subtile(dungeon->owner, PwrK_DESTRWALLS, 3, x, y, PwCast_Unrevealed, PwMod_Default) > Lb_OK)
                             return TDR_DigSlab;
-                    }
-                    else
-                    {
-                        mapblkw = get_map_block_at(digstl_x, digstl_y+3);
-                        slbw = get_slabmap_block(digslb_x, digslb_y+1);
-                        if(((mapblkw->flags & SlbAtFlg_Filled) >= 1) && (slabmap_owner(slbw) != dungeon->owner))
-                        {
-                            if (magic_use_available_power_on_subtile(dungeon->owner, PwrK_DESTRWALLS, 3, digstl_x, digstl_y+3, PwCast_Unrevealed, PwMod_Default) > Lb_OK)
-                                return TDR_DigSlab;
-                        }
-                        else
-                        {
-                            mapblkw = get_map_block_at(digstl_x-3, digstl_y);
-                            slbw = get_slabmap_block(digslb_x-1, digslb_y);
-                            if(((mapblkw->flags & SlbAtFlg_Filled) >= 1) && (slabmap_owner(slbw) != dungeon->owner))
-                            {
-                                if (magic_use_available_power_on_subtile(dungeon->owner, PwrK_DESTRWALLS, 3, digstl_x-3, digstl_y, PwCast_Unrevealed, PwMod_Default) > Lb_OK)
-                                    return TDR_DigSlab;
-                            }
-                            else
-                            {
-                                mapblkw = get_map_block_at(digstl_x+3, digstl_y);
-                                slbw = get_slabmap_block(digslb_x+1, digslb_y);
-                                if(((mapblkw->flags & SlbAtFlg_Filled) >= 1) && (slabmap_owner(slbw) != dungeon->owner))
-                                {
-                                    if (magic_use_available_power_on_subtile(dungeon->owner, PwrK_DESTRWALLS, 3, digstl_x+3, digstl_y, PwCast_Unrevealed, PwMod_Default) > Lb_OK)
-                                        return TDR_DigSlab;
-                                }
-                            }
-                        }
                     }
                 }
                 if (try_game_action(comp, dungeon->owner, GA_MarkDig, 0, digstl_x, digstl_y, 1, 1) <= Lb_OK)

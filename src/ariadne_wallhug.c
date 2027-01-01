@@ -34,6 +34,8 @@
 #include "thing_navigate.h"
 #include "engine_camera.h"
 #include "config_terrain.h"
+#include "thing_creature.h"
+#include "player_instances.h"
 #include "creature_control.h"
 #include "creature_states.h"
 #include "config_creature.h"
@@ -382,6 +384,15 @@ void set_hugging_pos_using_blocked_flags(struct Coord3d *dstpos, struct Thing *c
     dstpos->z.val = tmpos.z.val;
 }
 
+/* Hero diggers must preserve the architecture of their own dungeon.
+ * Ownership is checked at the moment of use, not at creature creation. */
+TbBool good_digger_own_fortification(const struct Thing *creatng, const struct SlabMap *slb)
+{
+    return creatng->owner == PLAYER_GOOD && thing_is_creature_digger(creatng) &&
+        !slabmap_block_invalid(slb) && slabmap_owner(slb) == PLAYER_GOOD &&
+        get_slab_stats(slb)->category == SlbAtCtg_FortifiedWall;
+}
+
 /**
  * Returns the first subtile that the creature will collide with.
  *
@@ -419,6 +430,10 @@ static long get_map_index_of_first_block_thing_colliding_with_at(struct Thing *c
 
             struct Map* mapblk = get_map_block_at(current_stl_x,current_stl_y);
             struct SlabMap* slb = get_slabmap_block(subtile_slab(current_stl_x), subtile_slab(current_stl_y));
+
+            // Own hero fortifications are solid obstacles, even for tunnelling.
+            if ((mapblk->flags & SlbAtFlg_Blocking) && good_digger_own_fortification(creatng, slb))
+                return get_subtile_number(current_stl_x, current_stl_y);
 
             // If the current subtile has none of the attribute flags passed to this function (as slab_flags) and is not ROCK
             // OR the current subtile is a dungeon wall that we should dig through.

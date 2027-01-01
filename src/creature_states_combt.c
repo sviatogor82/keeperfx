@@ -3560,7 +3560,8 @@ short creature_damage_walls(struct Thing *creatng)
 
 
         if ((mapblk->flags & SlbAtFlg_Blocking) != 0
-            && (creatng->owner == slabmap_owner(slb)))
+            && (creatng->owner == slabmap_owner(slb))
+            && !good_digger_own_fortification(creatng, slb))
         {
             struct SlabConfigStats* slabst = get_slab_stats(slb);
             if (slabst->category == SlbAtCtg_FortifiedWall)

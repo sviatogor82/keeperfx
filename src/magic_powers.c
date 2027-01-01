@@ -118,6 +118,42 @@ const Magic_use_Func magic_use_func_list[] = {
 };
 /******************************************************************************/
 
+/* Respect the casting player's alliance flags, including roaming heroes
+ * without a keeper dungeon. Self and neutral terrain keep their old rules. */
+static TbBool destroy_walls_allied_slab(PlayerNumber caster, const struct SlabMap *slb)
+{
+    if (slabmap_block_invalid(slb))
+        return false;
+    PlayerNumber owner = slabmap_owner(slb);
+    if (owner == caster || owner == game.neutral_player_num || caster == game.neutral_player_num)
+        return false;
+    return player_allied_with(get_player(caster), owner);
+}
+
+static TbBool destroy_walls_protected_target(PlayerNumber caster, MapSubtlCoord x, MapSubtlCoord y)
+{
+    if (!subtile_has_slab(x, y))
+        return false;
+    const struct SlabMap *slb = get_slabmap_for_subtile(x, y);
+    if (!destroy_walls_allied_slab(caster, slb))
+        return false;
+    const struct SlabConfigStats *stats = get_slab_stats(slb);
+    if (stats->category == SlbAtCtg_FortifiedWall || stats->category == SlbAtCtg_FriableDirt)
+        return true;
+    const struct Map *mapblk = get_map_block_at(stl_slab_center_subtile(x), stl_slab_center_subtile(y));
+    return (mapblk->flags & SlbAtFlg_Blocking) &&
+        !(mapblk->flags & (SlbAtFlg_IsDoor | SlbAtFlg_IsRoom | SlbAtFlg_Valuable)) && slb->kind != SlbT_ROCK;
+}
+
+static TbBool power_uses_destroy_walls(const struct PowerConfigStats *powerst)
+{
+    if (power_model_stats_invalid(powerst))
+        return false;
+    int idx = powerst->magic_use_func_idx;
+    return idx > 0 && idx < (int)(sizeof(magic_use_func_list) / sizeof(magic_use_func_list[0])) &&
+        magic_use_func_list[idx] == magic_use_power_destroy_walls;
+}
+
 /**
  * Returns if power can be casted or given thing and/or coordinates.
  * @param plyr_idx
@@ -134,6 +170,8 @@ TbBool can_cast_spell_f(PlayerNumber plyr_idx, PowerKind pwkind, MapSubtlCoord s
     struct PlayerInfo* player = get_player(plyr_idx);
     if (player->work_state == PSt_FreeDestroyWalls)
     {
+        if (destroy_walls_protected_target(plyr_idx, stl_x, stl_y))
+            return false;
         struct SlabConfigStats *slabst = get_slab_stats(get_slabmap_for_subtile(stl_x, stl_y));
         return ( (slabst->category == SlbAtCtg_FortifiedWall) || (slabst->category == SlbAtCtg_FriableDirt) );
     }
@@ -654,6 +692,8 @@ TbBool can_cast_power_at_xy(PlayerNumber plyr_idx, PowerKind pwkind, MapSubtlCoo
     powerst = get_power_model_stats(pwkind);
     if (power_model_stats_invalid(powerst))
         return false;
+    if (power_uses_destroy_walls(powerst) && destroy_walls_protected_target(plyr_idx, stl_x, stl_y))
+        return false;
     can_cast = powerst->can_cast_flags | allow_flags;
     // Allow casting only on revealed tiles (unless the power overrides this)
     if ((can_cast & PwCast_Unrevealed) == 0)
@@ -1168,6 +1208,9 @@ static TbResult magic_use_power_hand(PowerKind power_kind, PlayerNumber plyr_idx
 
 static TbResult magic_use_power_destroy_walls(PowerKind power_kind, PlayerNumber plyr_idx, struct Thing *thing, MapSubtlCoord stl_x, MapSubtlCoord stl_y, KeepPwrLevel power_level, unsigned long mod_flags)
 {
+    // Direct casts (including TNT and free casts) must not bypass alliances.
+    if (destroy_walls_protected_target(plyr_idx, stl_x, stl_y))
+        return Lb_FAIL;
     // If we can't afford the power, fail
     SYNCDBG(16,"Starting");
     if ((mod_flags & PwMod_CastForFree) == 0)
@@ -1188,7 +1231,7 @@ static TbResult magic_use_power_destroy_walls(PowerKind power_kind, PlayerNumber
         for (MapSlabCoord slb_x=slb_x_start; slb_x < slb_x_end ; slb_x++,i++)
         {
             struct SlabMap *slb = get_slabmap_block(slb_x, slb_y);
-            if (slabmap_block_invalid(slb))
+            if (slabmap_block_invalid(slb) || destroy_walls_allied_slab(plyr_idx, slb))
                 continue;
             struct Map *mapblk = get_map_block_at(slab_subtile_center(slb_x),slab_subtile_center(slb_y));
             if (!(mapblk->flags & SlbAtFlg_Blocking) || (mapblk->flags & (SlbAtFlg_IsDoor|SlbAtFlg_IsRoom|SlbAtFlg_Valuable)) || (slb->kind == SlbT_ROCK) )
@@ -2013,6 +2056,10 @@ TbResult magic_use_available_power_on_thing(PlayerNumber plyr_idx, PowerKind pwk
 TbResult magic_use_power_direct(PlayerNumber plyr_idx, PowerKind pwkind,
     KeepPwrLevel power_level, MapSubtlCoord stl_x, MapSubtlCoord stl_y, struct Thing *thing, unsigned long allow_flags)
 {
+    // Reject a protected target before reporting a cast to script callbacks.
+    if (power_uses_destroy_walls(get_power_model_stats(pwkind)) &&
+        destroy_walls_protected_target(plyr_idx, stl_x, stl_y))
+        return Lb_FAIL;
     lua_on_power_cast(plyr_idx, pwkind, power_level, stl_x, stl_y, thing);
 
     const struct PowerConfigStats* powerst = get_power_model_stats(pwkind);

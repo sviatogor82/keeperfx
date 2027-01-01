@@ -41,6 +41,7 @@
 #include "room_garden.h"
 #include "config_creature.h"
 #include "config_terrain.h"
+#include "ariadne_wallhug.h"
 #include "power_process.h"
 #include "lua_cfg_funcs.h"
 #include "lua_triggers.h"
@@ -302,6 +303,8 @@ SubtlCodedCoords process_dig_shot_hit_wall(struct Thing *thing, long blocked_fla
     SubtlCodedCoords result = get_subtile_number(stl_x, stl_y);
     struct SlabMap* slb = get_slabmap_for_subtile(stl_x, stl_y);
     *health = slb->health;
+    if (good_digger_own_fortification(diggertng, slb))
+        return result;
     // You can only dig your own tiles or non-fortified neutral ground (dirt/gold)
     // If you're not the tile owner, unless the classic bug mode is enabled.
     if (!(game.conf.rules[diggertng->owner].game.classic_bugs_flags & ClscBug_BreakNeutralWalls))

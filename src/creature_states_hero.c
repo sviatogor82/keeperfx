@@ -1414,6 +1414,17 @@ long creature_tunnel_to(struct Thing *creatng, struct Coord3d *pos, short speed)
     if (tnlret == 2)
     {
         i = cctrl->navi.first_colliding_block;
+        const struct SlabMap *target_slab = get_slabmap_for_subtile(stl_num_decode_x(i), stl_num_decode_y(i));
+        if (good_digger_own_fortification(creatng, target_slab))
+        {
+            // A previously selected tile may have been reinforced or changed owner.
+            if (cctrl->instance_id == CrInst_TUNNEL)
+                clear_creature_instance(creatng);
+            initialise_wallhugging_path_from_to(&cctrl->navi, &creatng->mappos, pos);
+            cctrl->navi.pos_next = creatng->mappos;
+            creature_set_speed(creatng, 0);
+            return 0;
+        }
         if (cctrl->navi.second_colliding_block != i)
         {
             cctrl->navi.second_colliding_block = i;
