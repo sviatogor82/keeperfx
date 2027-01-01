@@ -521,6 +521,7 @@ struct ComputerTask *get_task_in_progress_in_list(const struct Computer2 *comp, 
 TbBool is_task_in_progress(struct Computer2 *comp, ComputerTaskType ttype);
 TbBool is_task_in_progress_using_hand(struct Computer2 *comp);
 void computer_process_lair_conflicts(struct Computer2 *comp);
+TbBool computer_lair_needs_conflict_room(struct Computer2 *comp);
 TbBool computer_task_invalid(const struct ComputerTask *ctask);
 TbBool remove_task(struct Computer2 *comp, struct ComputerTask *ctask);
 void shut_down_task_process(struct Computer2 *comp, struct ComputerTask *ctask);

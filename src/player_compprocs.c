@@ -491,7 +491,12 @@ TbBool computer_room_needs_additional(struct Computer2 *comp, RoomKind kind)
     get_room_kind_total_and_used_capacity(dungeon, kind, &total, &used);
     long spare = max(0, total - used);
     if (room_role_matches(kind, RoRoF_LairStorage) || room_role_matches(kind, RoRoF_GoldStorage))
-        return total <= 0 || computer_get_room_kind_free_capacity(comp, kind) <= total / 10 + 1;
+    {
+        if (total <= 0 || computer_get_room_kind_free_capacity(comp, kind) <= total / 10 + 1)
+            return true;
+        // Free capacity alone cannot resolve incompatible co-residents.
+        return kind == RoK_LAIR && computer_lair_needs_conflict_room(comp);
+    }
     if (kind == RoK_LIBRARY || kind == RoK_TRAINING || kind == RoK_WORKSHOP || kind == RoK_SCAVENGER)
     {
         CreatureJob job = kind == RoK_LIBRARY ? Job_RESEARCH : kind == RoK_TRAINING ? Job_TRAIN :
@@ -1487,14 +1492,29 @@ void suspend_process(struct Computer2 *comp, struct ComputerProcess *cproc)
 
 TbBool reactivate_build_process(struct Computer2* comp, RoomKind rkind)
 {
+    // Do not reopen an existing construction (including a bridge wait).
+    if (room_build_pending(comp, rkind)) return false;
     for (int i = 0; i < COMPUTER_PROCESSES_COUNT + 1; i++)
     {
         struct ComputerProcess* cproc = &comp->processes[i];
+        if (flag_is_set(cproc->flags, ComProc_ListEnd)) break;
         if ((cproc->func_check == cpfl_computer_check_any_room) && (cproc->process_configuration_value_4 == rkind))
         {
-            clear_flag(cproc->flags, ComProc_Unkn0004);
-            cproc->last_run_turn = 0;
-            return true;
+            // Preserve explicit disable/suspend flags. Completed ordinary room
+            // processes use 0008, not just 0004; the selector skips both.
+            if (any_flag_is_set(cproc->flags, (ComProc_Unkn0001 | ComProc_Unkn0010 | ComProc_Unkn0020)))
+                continue;
+            if (any_flag_is_set(cproc->flags, (ComProc_Unkn0004 | ComProc_Unkn0008)))
+            {
+                clear_flag(cproc->flags, ComProc_Unkn0004 | ComProc_Unkn0008);
+                cproc->last_run_turn = 0;
+                cproc->process_parameter_3 = 0;
+                SYNCLOG("AI room process reactivated: player %d, %s", (int)comp->dungeon->owner, room_code_name(rkind));
+                return true;
+            }
+            // An already runnable process retains its scheduling age. Resetting
+            // it on every periodic check would make room requests compete unfairly.
+            return false;
         }
     }
     return false;
