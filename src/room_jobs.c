@@ -350,15 +350,39 @@ TbBool creature_setup_adjacent_move_for_job_within_room_f(struct Thing *creatng,
         result = person_get_somewhere_adjacent_in_room_f(creatng, room, &pos, func_name);
         break;
     }
-    if (result)
+    NaviRouteFlags nav_flags = room->owner == creatng->owner ? NavRtF_Physical : NavRtF_Default;
+    if (result && setup_person_move_to_position_f(creatng,pos.x.stl.num,pos.y.stl.num,nav_flags,func_name))
+        return true;
+    // The geometry-only adjacent search may choose a position that cannot be
+    // reached. Use the same verified room-position fallback as room entry.
+    unsigned char area = RoArC_ANY;
+    if (room_area == JoKF_WorkOnAreaBorder) area = RoArC_BORDER;
+    if (room_area == JoKF_WorkOnAreaCenter) area = RoArC_CENTER;
+    if (find_reachable_room_position(creatng,room,nav_flags,area,INT32_MAX,&pos) >= 0 &&
+        (pos.x.stl.num != creatng->mappos.x.stl.num || pos.y.stl.num != creatng->mappos.y.stl.num) &&
+        setup_person_move_to_position_f(creatng,pos.x.stl.num,pos.y.stl.num,nav_flags,func_name)) return true;
+    // The nearest valid representative can be our current cell. Probe other
+    // cells in the local 3x3 slab neighbourhood rather than simulate movement
+    // to the current position. Only test actual room cells, respecting area.
+    MapSlabCoord sx = subtile_slab(creatng->mappos.x.stl.num), sy = subtile_slab(creatng->mappos.y.stl.num);
+    for (int dy = -1; dy <= 1; ++dy)
+    for (int dx = -1; dx <= 1; ++dx)
     {
-        if (!setup_person_move_to_position_f(creatng, pos.x.stl.num, pos.y.stl.num, room->owner == creatng->owner ? NavRtF_Physical : NavRtF_Default, func_name)) {
-            ERRORLOG("%s: Cannot move %s index %d in %s room",func_name,thing_model_name(creatng),(int)creatng->index,room_code_name(room->kind));
-            result = false;
+        MapSlabCoord x = sx + dx, y = sy + dy;
+        if (x < 0 || y < 0 || x >= game.map_tiles_x || y >= game.map_tiles_y) continue;
+        if (get_room_xy(slab_subtile_center(x),slab_subtile_center(y))->index != room->index) continue;
+        if (area == RoArC_BORDER && !slab_is_area_outer_border(x,y)) continue;
+        if (area == RoArC_CENTER && !slab_is_area_inner_fill(x,y)) continue;
+        for (int sub = 0; sub < 9; ++sub)
+        {
+            MapSubtlCoord tx = slab_subtile(x,sub % 3), ty = slab_subtile(y,sub / 3);
+            if (tx == creatng->mappos.x.stl.num && ty == creatng->mappos.y.stl.num) continue;
+            if (get_navigation_map_floor_height(tx,ty) >= 4) continue;
+            if (setup_person_move_to_position_f(creatng,tx,ty,nav_flags,func_name)) return true;
         }
-    } else {
-        WARNLOG("%s: No position to move %s index %d in %s room",func_name,thing_model_name(creatng),(int)creatng->index,room_code_name(room->kind));
     }
+    WARNLOG("%s: No reachable work position for %s index %d in %s room",func_name,thing_model_name(creatng),(int)creatng->index,room_code_name(room->kind));
+    result = false;
     return result;
 }
 

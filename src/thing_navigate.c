@@ -133,7 +133,7 @@ TbBool get_nearest_valid_position_for_creature_at(struct Thing *thing, struct Co
 
 }
 
-static void get_nearest_navigable_point_for_thing(struct Thing *thing, struct Coord3d *pos1, struct Coord3d *pos2, NaviRouteFlags flags)
+static TbBool get_nearest_navigable_point_for_thing(struct Thing *thing, struct Coord3d *pos1, struct Coord3d *pos2, NaviRouteFlags flags)
 {
     long nav_sizexy;
     int32_t px;
@@ -145,14 +145,18 @@ static void get_nearest_navigable_point_for_thing(struct Thing *thing, struct Co
         owner_player_navigating = thing->owner;
     nav_sizexy = thing_nav_block_sizexy(thing);
     if (nav_sizexy > 0) nav_sizexy--;
-    nearest_search(nav_sizexy, thing->mappos.x.val, thing->mappos.y.val,
+    TbBool found = nearest_search(nav_sizexy, thing->mappos.x.val, thing->mappos.y.val,
       pos1->x.val, pos1->y.val, &px, &py);
-    pos2->x.val = px;
-    pos2->y.val = py;
-    pos2->z.val = get_thing_height_at(thing, pos2);
-    if (thing_in_wall_at(thing, pos2))
-        get_nearest_valid_position_for_creature_at(thing, pos2);
+    if (found)
+    {
+        pos2->x.val = px;
+        pos2->y.val = py;
+        pos2->z.val = get_thing_height_at(thing, pos2);
+        if (thing_in_wall_at(thing, pos2))
+            found = get_nearest_valid_position_for_creature_at(thing, pos2);
+    }
     nav_thing_can_travel_over_lava = 0;
+    return found;
 }
 
 // Diagnostic only. Existing failure paths and RNG are unchanged.
@@ -229,8 +233,8 @@ TbBool setup_person_move_close_to_position(struct Thing *thing, MapSubtlCoord st
         return false;
     }
     struct Coord3d navpos;
-    get_nearest_navigable_point_for_thing(thing, &trgpos, &navpos, flags);
-    if (!creature_can_navigate_to_with_storage(thing, &navpos, flags))
+    if (!get_nearest_navigable_point_for_thing(thing, &trgpos, &navpos, flags) ||
+        !creature_can_navigate_to_with_storage(thing, &navpos, flags))
     {
         SYNCDBG(19,"The %s cannot reach subtile (%d,%d)",thing_model_name(thing),(int)stl_x,(int)stl_y);
         return false;

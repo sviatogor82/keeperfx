@@ -578,7 +578,9 @@ CrStateRet scavengering(struct Thing *creatng)
         return CrStRet_Modified;
     }
     if (!creature_setup_adjacent_move_for_job_within_room(creatng, room, Job_SCAVENGE)) {
-        return CrStRet_Unchanged;
+        remove_creature_from_work_room(creatng);
+        set_start_state(creatng);
+        return CrStRet_ResetFail;
     }
     creatng->continue_state = get_continue_state_for_job(Job_SCAVENGE);
     return CrStRet_Modified;

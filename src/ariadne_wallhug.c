@@ -487,173 +487,91 @@ static long creature_cannot_move_directly_to_with_collide_sub(struct Thing *crea
     return 0;
 }
 
+/* Use actual signed segment interpolation, not abs() or swapped axes.
+ * These probes are also used by the first-collision lookup below. */
+struct WallhugSegment {
+    struct Coord3d start, end;
+    int64_t dx, dy, ax, ay;
+    long bx, by;
+    TbBool cross_x, cross_y, end_pending;
+};
+
+static TbBool wallhug_position_in_map(const struct Coord3d *pos)
+{
+    return pos->x.val >= 0 && pos->y.val >= 0 &&
+        pos->x.val / COORD_PER_STL < game.navigation_map_size_x &&
+        pos->y.val / COORD_PER_STL < game.navigation_map_size_y;
+}
+
+static struct WallhugSegment wallhug_segment(const struct Coord3d *start, const struct Coord3d *end)
+{
+    struct WallhugSegment seg = {0};
+    seg.start = *start;
+    seg.end = *end;
+    seg.dx = (int64_t)end->x.val - start->x.val;
+    seg.dy = (int64_t)end->y.val - start->y.val;
+    seg.ax = seg.dx < 0 ? -seg.dx : seg.dx;
+    seg.ay = seg.dy < 0 ? -seg.dy : seg.dy;
+    seg.cross_x = start->x.stl.num != end->x.stl.num;
+    seg.cross_y = start->y.stl.num != end->y.stl.num;
+    seg.bx = seg.dx < 0 ? (start->x.val & ~255L) - 1 : (start->x.val & ~255L) + COORD_PER_STL;
+    seg.by = seg.dy < 0 ? (start->y.val & ~255L) - 1 : (start->y.val & ~255L) + COORD_PER_STL;
+    seg.end_pending = true;
+    return seg;
+}
+
+static TbBool wallhug_next_probe(struct WallhugSegment *seg, struct Coord3d *pos)
+{
+    if (!seg->cross_x && !seg->cross_y)
+    {
+        if (!seg->end_pending) return false;
+        seg->end_pending = false;
+        *pos = seg->end;
+        return true;
+    }
+    int64_t tx = seg->dx < 0 ? seg->start.x.val - seg->bx : seg->bx - seg->start.x.val;
+    int64_t ty = seg->dy < 0 ? seg->start.y.val - seg->by : seg->by - seg->start.y.val;
+    *pos = seg->start;
+    if (seg->cross_x && (!seg->cross_y || tx * seg->ay <= ty * seg->ax))
+    {
+        pos->x.val = seg->bx;
+        pos->y.val = seg->start.y.val + seg->dy * (seg->bx - seg->start.x.val) / seg->dx;
+        seg->bx += seg->dx < 0 ? -COORD_PER_STL : COORD_PER_STL;
+        seg->cross_x = seg->dx < 0 ? seg->bx >= seg->end.x.val : seg->bx <= seg->end.x.val;
+    }
+    else
+    {
+        pos->y.val = seg->by;
+        pos->x.val = seg->start.x.val + seg->dx * (seg->by - seg->start.y.val) / seg->dy;
+        seg->by += seg->dy < 0 ? -COORD_PER_STL : COORD_PER_STL;
+        seg->cross_y = seg->dy < 0 ? seg->by >= seg->end.y.val : seg->by <= seg->end.y.val;
+    }
+    if (pos->x.val == seg->end.x.val && pos->y.val == seg->end.y.val)
+        seg->end_pending = false;
+    return true;
+}
+
 long creature_cannot_move_directly_to_with_collide(struct Thing *creatng, struct Coord3d *pos, long slab_flags, PlayerBitFlags crt_owner_flags)
 {
-    MapCoord clpcor;
-
-    struct Coord3d next_pos;
-    struct Coord3d prev_pos = creatng->mappos;
-    MapCoordDelta dt_x = (prev_pos.x.val - pos->x.val);
-    MapCoordDelta dt_y = (prev_pos.y.val - pos->y.val);
-    int cannot_mv = 0;
-    struct Coord3d orig_pos = creatng->mappos;
-    if ((pos->x.stl.num == prev_pos.x.stl.num) || (pos->y.stl.num == prev_pos.y.stl.num))
+    const struct Coord3d orig = creatng->mappos;
+    if (!wallhug_position_in_map(&orig) || !wallhug_position_in_map(pos)) return 4;
+    struct WallhugSegment seg = wallhug_segment(&orig,pos);
+    struct Coord3d probe;
+    int result = 0;
+    while (wallhug_next_probe(&seg,&probe))
     {
-        // Only one coordinate changed enough to switch subtile - easy path
-        cannot_mv = creature_cannot_move_directly_to_with_collide_sub(creatng, *pos, slab_flags, crt_owner_flags);
-        return cannot_mv;
+        probe.z.val = creatng->mappos.z.val;
+        int blocked = creature_cannot_move_directly_to_with_collide_sub(creatng,probe,slab_flags,crt_owner_flags);
+        if (blocked == 4) { result = 4; break; }
+        if (blocked == 1) result = 1;
+        if (probe.x.val == seg.end.x.val && probe.y.val == seg.end.y.val) break;
+        // Evaluate each following point at the height of the last one, but
+        // never leave the simulated position in the actual creature record.
+        creatng->mappos = probe;
+        creatng->mappos.z.val = blocked == 1 ? 0 : get_thing_height_at(creatng,&probe);
     }
-
-    if (cross_x_boundary_first(&prev_pos, pos))
-    {
-        if (pos->x.val <= prev_pos.x.val)
-            clpcor = (prev_pos.x.val & 0xFFFFFF00) - 1;
-        else
-            clpcor = (prev_pos.x.val + COORD_PER_STL) & 0xFFFFFF00;
-        next_pos.x.val = clpcor;
-        next_pos.y.val = dt_y * abs(clpcor - orig_pos.x.val) / dt_x + orig_pos.y.val;
-        next_pos.z.val = prev_pos.z.val;
-        switch (creature_cannot_move_directly_to_with_collide_sub(creatng, prev_pos, slab_flags, crt_owner_flags))
-        {
-        case 0:
-            creatng->mappos = next_pos;
-            creatng->mappos.z.val = get_thing_height_at(creatng, &next_pos);
-            break;
-        case 1:
-            creatng->mappos = orig_pos;
-            cannot_mv = 1;
-            break;
-        case 4:
-            // mappos unchanged - no need to restore
-            return 4;
-        }
-
-        prev_pos = creatng->mappos;
-        if (pos->y.val <= prev_pos.y.val)
-            clpcor = (prev_pos.y.val & 0xFFFFFF00) - 1;
-        else
-            clpcor = (prev_pos.y.val + COORD_PER_STL) & 0xFFFFFF00;
-        next_pos.y.val = clpcor;
-        next_pos.x.val = dt_x * abs(clpcor - orig_pos.y.val) / dt_y + orig_pos.x.val;
-        next_pos.z.val = prev_pos.z.val;
-        switch (creature_cannot_move_directly_to_with_collide_sub(creatng, next_pos, slab_flags, crt_owner_flags))
-        {
-        case 0:
-            creatng->mappos = next_pos;
-            creatng->mappos.z.val = get_thing_height_at(creatng, &next_pos);
-            break;
-        case 1:
-            creatng->mappos = next_pos;
-            creatng->mappos.z.val = 0;
-            cannot_mv = 1;
-            break;
-        case 4:
-            creatng->mappos = orig_pos;
-            return 4;
-        }
-
-        prev_pos = creatng->mappos;
-        next_pos.x.val = pos->x.val;
-        next_pos.y.val = pos->y.val;
-        next_pos.z.val = creatng->mappos.z.val;
-        switch (creature_cannot_move_directly_to_with_collide_sub(creatng, next_pos, slab_flags, crt_owner_flags))
-        {
-        case 0:
-            creatng->mappos = orig_pos; // restore mappos
-            break;
-        case 1:
-            creatng->mappos = orig_pos; // restore mappos
-            cannot_mv = 1;
-            break;
-        case 4:
-            creatng->mappos = orig_pos;
-            return 4;
-        }
-        return cannot_mv;
-    }
-
-    if (cross_y_boundary_first(&prev_pos, pos))
-    {
-        if (pos->y.val <= prev_pos.y.val)
-            clpcor = (prev_pos.y.val & 0xFFFFFF00) - 1;
-        else
-            clpcor = (prev_pos.y.val + COORD_PER_STL) & 0xFFFFFF00;
-        next_pos.y.val = clpcor;
-        next_pos.x.val = dt_x * abs(clpcor - orig_pos.y.val) / dt_y + orig_pos.x.val;
-        next_pos.z.val = prev_pos.z.val;
-        switch (creature_cannot_move_directly_to_with_collide_sub(creatng, next_pos, slab_flags, crt_owner_flags))
-        {
-        case 0:
-            creatng->mappos = next_pos;
-            creatng->mappos.z.val = get_thing_height_at(creatng, &next_pos);
-            break;
-        case 1:
-            creatng->mappos = next_pos;
-            creatng->mappos.z.val = 0;
-            cannot_mv = 1;
-            break;
-        case 4:
-            // mappos unchanged - no need to restore
-            return 4;
-        }
-        prev_pos = creatng->mappos;
-        if (pos->x.val <= prev_pos.x.val)
-            clpcor = (prev_pos.x.val & 0xFFFFFF00) - 1;
-        else
-            clpcor = (prev_pos.x.val + COORD_PER_STL) & 0xFFFFFF00;
-        next_pos.x.val = clpcor;
-        next_pos.y.val = dt_y * abs(clpcor - orig_pos.x.val) / dt_x + orig_pos.y.val;
-        next_pos.z.val = prev_pos.z.val;
-        switch (creature_cannot_move_directly_to_with_collide_sub(creatng, next_pos, slab_flags, crt_owner_flags))
-        {
-        case 0:
-            creatng->mappos = next_pos;
-            creatng->mappos.z.val = get_thing_height_at(creatng, &next_pos);
-            break;
-        case 1:
-            creatng->mappos = next_pos;
-            creatng->mappos.z.val = 0;
-            cannot_mv = 1;
-            break;
-        case 4:
-            creatng->mappos = orig_pos;
-            return 4;
-        }
-        prev_pos = creatng->mappos;
-        next_pos.x.val = pos->x.val;
-        next_pos.y.val = pos->y.val;
-        next_pos.z.val = prev_pos.z.val;
-        switch (creature_cannot_move_directly_to_with_collide_sub(creatng, *pos, slab_flags, crt_owner_flags))
-        {
-        default:
-            creatng->mappos = orig_pos; // restore mappos
-            break;
-        case 1:
-            creatng->mappos = orig_pos; // restore mappos
-            cannot_mv = 1;
-            break;
-        case 4:
-            creatng->mappos = orig_pos;
-            return 4;
-        }
-        return cannot_mv;
-    }
-
-    WARNDBG(3,"While moving %s index %d - crossing two boundaries, but neither is first",thing_model_name(creatng),(int)creatng->index);
-    switch (creature_cannot_move_directly_to_with_collide_sub(creatng, *pos, slab_flags, crt_owner_flags))
-    {
-    default:
-        creatng->mappos = orig_pos; // restore mappos
-        break;
-    case 1:
-        creatng->mappos = orig_pos; // restore mappos
-        cannot_mv = 1;
-        break;
-    case 4:
-        creatng->mappos = orig_pos;
-        return 4;
-    }
-    return cannot_mv;
+    creatng->mappos = orig;
+    return result;
 }
 
 static TbBool thing_can_continue_direct_line_to(struct Thing *creatng, struct Coord3d *pos1, struct Coord3d *pos2, long slab_flags, long speed, PlayerBitFlags crt_owner_flags)
@@ -1461,144 +1379,19 @@ static TbBool find_approach_position_to_subtile(const struct Coord3d *srcpos, Ma
     return (min_dist < INT32_MAX);
 }
 
+/* Inspect the first crossed cell boundaries in travel order, then the end.
+ * Do not turn a missing collision into map cell zero. */
 static SubtlCodedCoords get_map_index_of_first_block_thing_colliding_with_travelling_to(struct Thing *creatng, struct Coord3d *startpos, struct Coord3d *endpos, long slab_flags, PlayerBitFlags crt_owner_flags)
 {
-    SubtlCodedCoords stl_num;
-    struct Coord3d pos;
-    SubtlCodedCoords return_stl_num = 0;
-
-    struct Coord3d creature_pos = *startpos;
-
-    MapCoordDelta delta_x = creature_pos.x.val - endpos->x.val;
-    MapCoordDelta delta_y = creature_pos.y.val - endpos->y.val;
-
-    MapCoord reference_x = creatng->mappos.x.val;
-    MapCoord reference_y = creatng->mappos.y.val;
-    struct Coord3d orig_creat_pos = creatng->mappos;
-
-    if (endpos->x.stl.num == creature_pos.x.stl.num || endpos->y.stl.num == creature_pos.y.stl.num)
+    if (!wallhug_position_in_map(startpos) || !wallhug_position_in_map(endpos)) return -1;
+    struct WallhugSegment seg = wallhug_segment(startpos,endpos);
+    struct Coord3d probe;
+    while (wallhug_next_probe(&seg,&probe))
     {
-        stl_num = get_map_index_of_first_block_thing_colliding_with_at(creatng, endpos, slab_flags, crt_owner_flags);
-        if (stl_num >= 0)
-        {
-            return_stl_num = stl_num;
-        }
-        creatng->mappos = orig_creat_pos;
-        return return_stl_num;
+        long hit = get_map_index_of_first_block_thing_colliding_with_at(creatng,&probe,slab_flags,crt_owner_flags);
+        if (hit >= 0) return hit;
     }
-    if (!cross_x_boundary_first(&creature_pos, endpos))
-    {
-        if (cross_y_boundary_first(&creature_pos, endpos))
-        {
-            pos = creature_pos;
-            if (endpos->y.val <= creature_pos.y.val)
-            {
-                pos.y.stl.num = creature_pos.y.stl.num - 1;
-                pos.y.stl.pos = COORD_PER_STL - 1;
-            }
-            else
-            {
-                pos.y.stl.num = creature_pos.y.stl.num + 1;
-                pos.y.stl.pos = 0;
-            }
-            pos.x.val = (int)(delta_x * abs(pos.y.val - reference_x)) / delta_y + reference_y;
-
-            pos.z.val = creature_pos.z.val;
-            stl_num = get_map_index_of_first_block_thing_colliding_with_at(creatng, &pos, slab_flags, crt_owner_flags);
-            if (stl_num >= 0)
-            {
-                creatng->mappos = orig_creat_pos;
-                return stl_num;
-            }
-            creature_pos = creatng->mappos;
-            if (endpos->x.val <= creature_pos.x.val)
-            {
-                pos.x.stl.num = creature_pos.x.stl.num - 1;
-                pos.x.stl.pos = COORD_PER_STL - 1;
-            }
-            else
-            {
-                pos.x.stl.num = creature_pos.x.stl.num + 1;
-                pos.x.stl.pos = 0;
-            }
-
-            pos.y.val = (int)(delta_y * abs(pos.x.val - reference_x)) / delta_x + reference_y;
-            pos.z.val = creature_pos.z.val;
-            stl_num = get_map_index_of_first_block_thing_colliding_with_at(creatng, &pos, slab_flags, crt_owner_flags);
-            if (stl_num >= 0)
-            {
-                creatng->mappos = orig_creat_pos;
-                return stl_num;
-            }
-            creature_pos = creatng->mappos;
-            pos.x.val = endpos->x.val;
-            pos.y = endpos->y;
-            pos.z = creatng->mappos.z;
-            stl_num = get_map_index_of_first_block_thing_colliding_with_at(creatng, &pos, slab_flags, crt_owner_flags);
-            if (stl_num >= 0)
-            {
-                return_stl_num = stl_num;
-            }
-            creatng->mappos = orig_creat_pos;
-            return return_stl_num;
-        }
-        stl_num = get_map_index_of_first_block_thing_colliding_with_at(creatng, endpos, slab_flags, crt_owner_flags);
-        if (stl_num >= 0)
-        {
-            return_stl_num = stl_num;
-        }
-        creatng->mappos = orig_creat_pos;
-        return stl_num;
-    }
-    if (endpos->x.val <= creature_pos.x.val)
-    {
-        pos.x.stl.num = creature_pos.x.stl.num - 1;
-        pos.x.stl.pos = COORD_PER_STL - 1;
-    }
-    else
-    {
-        pos.x.stl.num = creature_pos.x.stl.num + 1;
-        pos.x.stl.pos = 0;
-    }
-    pos.y.val = (int)(delta_y * abs(pos.x.val - reference_y)) / delta_x + reference_x;
-    pos.z.val = creature_pos.z.val;
-    stl_num = get_map_index_of_first_block_thing_colliding_with_at(creatng, &pos, slab_flags, crt_owner_flags);
-    if (stl_num >= 0)
-    {
-        creatng->mappos = orig_creat_pos;
-        return stl_num;
-    }
-    creature_pos = creatng->mappos;
-    if (endpos->y.val <= creature_pos.y.val)
-    {
-        pos.y.stl.num = creature_pos.y.stl.num - 1;
-        pos.y.stl.pos = COORD_PER_STL - 1;
-    }
-    else
-    {
-        pos.y.stl.num = creature_pos.y.stl.num + 1;
-        pos.y.stl.pos = 0;
-    }
-    pos.x.val = (int)(delta_x * abs(pos.y.val - reference_x)) / delta_y + reference_y;
-    pos.z.val = creature_pos.z.val;
-    stl_num = get_map_index_of_first_block_thing_colliding_with_at(creatng, &pos, slab_flags, crt_owner_flags);
-    if (stl_num >= 0)
-    {
-        creatng->mappos = orig_creat_pos;
-        return stl_num;
-    }
-
-    creature_pos = creatng->mappos;
-    pos = *endpos;
-    pos.z.val = creatng->mappos.z.val;
-
-    stl_num = get_map_index_of_first_block_thing_colliding_with_at(creatng, &pos, slab_flags, crt_owner_flags);
-    if (stl_num >= 0)
-    {
-        return_stl_num = stl_num;
-    }
-    creatng->mappos = orig_creat_pos;
-    return return_stl_num;
+    return -1;
 }
 
 static TbBool navigation_push_towards_target(struct Navigation *navi, struct Thing *creatng, const struct Coord3d *pos, MoveSpeed speed, MoveSpeed nav_radius, PlayerBitFlags crt_owner_flags)
@@ -1632,6 +1425,13 @@ static TbBool navigation_push_towards_target(struct Navigation *navi, struct Thi
     if (cannot_move == 1)
     {
         SubtlCodedCoords stl_num = get_map_index_of_first_block_thing_colliding_with_travelling_to(creatng, &creatng->mappos, &navi->pos_next, SlbAtFlg_Filled|SlbAtFlg_Digable, IGNORE_SLAB_OWNER_CHECK);
+        if (stl_num < 0)
+        {
+            struct Coord3d target = *pos;
+            initialise_wallhugging_path_from_to(navi, &creatng->mappos, &target);
+            navi->pos_next = creatng->mappos;
+            return false;
+        }
         navi->first_colliding_block = stl_num;
         MapSubtlCoord stl_x = slab_subtile_center(subtile_slab(stl_num_decode_x(stl_num)));
         MapSubtlCoord stl_y = slab_subtile_center(subtile_slab(stl_num_decode_y(stl_num)));
@@ -1689,10 +1489,10 @@ long get_next_position_and_angle_required_to_tunnel_creature_to(struct Thing *cr
             {
                 struct SlabMap *slb;
                 stl_num = get_map_index_of_first_block_thing_colliding_with_travelling_to(creatng, &creatng->mappos, &navi->pos_next, SlbAtFlg_Filled|SlbAtFlg_Digable, IGNORE_SLAB_OWNER_CHECK);
-                slb = get_slabmap_for_subtile(stl_num_decode_x(stl_num), stl_num_decode_y(stl_num));
+                slb = stl_num < 0 ? NULL : get_slabmap_for_subtile(stl_num_decode_x(stl_num), stl_num_decode_y(stl_num));
                 PlayerBitFlags ownflag;
                 ownflag = 0;
-                if (!slabmap_block_invalid(slb)) {
+                if (slb != NULL && !slabmap_block_invalid(slb)) {
                     ownflag = to_flag(slabmap_owner(slb));
                 }
                 navi->owner_flags[0] = ownflag;
@@ -1728,6 +1528,12 @@ long get_next_position_and_angle_required_to_tunnel_creature_to(struct Thing *cr
             if (cannot_move == 1)
             {
                 stl_num = get_map_index_of_first_block_thing_colliding_with_travelling_to(creatng, &creatng->mappos, &navi->pos_next, SlbAtFlg_Filled|SlbAtFlg_Digable, IGNORE_SLAB_OWNER_CHECK);
+                if (stl_num < 0)
+                {
+                    initialise_wallhugging_path_from_to(navi, &creatng->mappos, pos);
+                    navi->pos_next = creatng->mappos;
+                    return 1;
+                }
                 navi->first_colliding_block = stl_num;
                 nav_radius = thing_nav_sizexy(creatng) / 2;
                 stl_x = slab_subtile_center(subtile_slab(stl_num_decode_x(stl_num)));
@@ -1885,6 +1691,12 @@ long get_next_position_and_angle_required_to_tunnel_creature_to(struct Thing *cr
             return 1;
         }
         stl_num = get_map_index_of_first_block_thing_colliding_with_travelling_to(creatng, &creatng->mappos, &navi->pos_next, SlbAtFlg_Filled|SlbAtFlg_Digable, IGNORE_SLAB_OWNER_CHECK);
+        if (stl_num < 0)
+        {
+            initialise_wallhugging_path_from_to(navi, &creatng->mappos, pos);
+            navi->pos_next = creatng->mappos;
+            return 1;
+        }
         navi->first_colliding_block = stl_num;
         nav_radius = thing_nav_sizexy(creatng) / 2;
         stl_x = slab_subtile_center(subtile_slab(stl_num_decode_x(stl_num)));
@@ -1911,7 +1723,6 @@ long get_next_position_and_angle_required_to_tunnel_creature_to(struct Thing *cr
                 navi->wallhug_retry_counter = 0;
                 navi->push_counter = 0;
             }
-            navi->navstate = NavS_WallhugPositionAdjust;
             return 1;
         }
         stl_x = slab_subtile_center(subtile_slab(stl_num_decode_x(navi->first_colliding_block)));

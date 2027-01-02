@@ -1368,8 +1368,10 @@ short tunneller_doing_nothing(struct Thing *creatng)
         struct Coord3d pos;
         if ((dungeon->num_active_creatrs > 0) || (dungeon->num_active_diggers > 0))
         {
-            get_random_position_in_dungeon_for_creature(plyr_idx, CrWaS_WithinDungeon, creatng, &pos);
-            send_tunneller_to_point_in_dungeon(creatng, plyr_idx, &pos);
+            if (get_random_position_in_dungeon_for_creature(plyr_idx, CrWaS_WithinDungeon, creatng, &pos))
+                send_tunneller_to_point_in_dungeon(creatng, plyr_idx, &pos);
+            else
+                send_tunneller_to_point_in_dungeon(creatng, plyr_idx, &get_player_soul_container(plyr_idx)->mappos);
         } else
         {
             struct Thing* heartng = get_player_soul_container(plyr_idx);
@@ -1379,12 +1381,68 @@ short tunneller_doing_nothing(struct Thing *creatng)
             }
             else
             {
-                get_random_position_in_dungeon_for_creature(plyr_idx, CrWaS_WithinDungeon, creatng, &pos);
-                send_tunneller_to_point_in_dungeon(creatng, plyr_idx, &pos);
+                if (get_random_position_in_dungeon_for_creature(plyr_idx, CrWaS_WithinDungeon, creatng, &pos))
+                    send_tunneller_to_point_in_dungeon(creatng, plyr_idx, &pos);
+                else
+                    send_tunneller_to_point_in_dungeon(creatng, plyr_idx, &heartng->mappos);
             }
         }
     }
     return 1;
+}
+
+/* Transient progress tracking. A creature-slot reuse or discontinuous turn
+ * (including a load) starts a new observation, not an inherited stall. */
+struct TunnelProgress {
+    int32_t creation_turn;
+    GameTurn last_turn;
+    MapCoord x, y, target_x, target_y;
+    unsigned short still_turns;
+    TbBool seen;
+};
+static struct TunnelProgress tunnel_progress[CREATURES_COUNT];
+
+static TbBool tunneller_stalled(struct Thing *creatng, const struct Coord3d *pos, TbBool digging)
+{
+    if (creatng->ccontrol_idx <= 0 || creatng->ccontrol_idx >= CREATURES_COUNT) return false;
+    struct TunnelProgress *p = &tunnel_progress[creatng->ccontrol_idx];
+    GameTurn now = get_gameturn();
+    if (!p->seen || p->creation_turn != creatng->creation_turn || now - p->last_turn != 1 ||
+        p->target_x != pos->x.val || p->target_y != pos->y.val ||
+        p->x != creatng->mappos.x.val || p->y != creatng->mappos.y.val || digging)
+        p->still_turns = 0;
+    else if (p->still_turns < 150) ++p->still_turns;
+    p->seen = true;
+    p->creation_turn = creatng->creation_turn;
+    p->last_turn = now;
+    p->x = creatng->mappos.x.val;
+    p->y = creatng->mappos.y.val;
+    p->target_x = pos->x.val;
+    p->target_y = pos->y.val;
+    return p->still_turns >= 150;
+}
+
+static void tunneller_replan(struct Thing *creatng, struct Coord3d *pos, const char *reason)
+{
+    struct CreatureControl *cctrl = creature_control_get_from_thing(creatng);
+    if (creatng->ccontrol_idx > 0 && creatng->ccontrol_idx < CREATURES_COUNT)
+        tunnel_progress[creatng->ccontrol_idx].seen = false;
+    if (cctrl->instance_id == CrInst_TUNNEL) clear_creature_instance(creatng);
+    initialise_wallhugging_path_from_to(&cctrl->navi,&creatng->mappos,pos);
+    cctrl->navi.pos_next = creatng->mappos;
+    creature_set_speed(creatng,0);
+    const char *outcome;
+    if (setup_person_move_to_coord(creatng,pos,NavRtF_Default)) {
+        creatng->continue_state = CrSt_TunnellerDoingNothing;
+        outcome = "walk to target";
+    } else if (creature_choose_random_destination_on_valid_adjacent_slab(creatng)) {
+        creatng->continue_state = CrSt_TunnellerDoingNothing;
+        outcome = "adjacent relocation";
+    } else {
+        internal_set_thing_state(creatng,CrSt_TunnellerDoingNothing);
+        outcome = "idle, no route";
+    }
+    SYNCLOG("Tunneller %d replanned: %s; %s",(int)creatng->index,reason,outcome);
 }
 
 long creature_tunnel_to(struct Thing *creatng, struct Coord3d *pos, short speed)
@@ -1414,15 +1472,16 @@ long creature_tunnel_to(struct Thing *creatng, struct Coord3d *pos, short speed)
     if (tnlret == 2)
     {
         i = cctrl->navi.first_colliding_block;
+        if (i < 0 || i >= (long)game.navigation_map_size_x * game.navigation_map_size_y)
+        {
+            tunneller_replan(creatng,pos,"invalid collision index");
+            return 0;
+        }
         const struct SlabMap *target_slab = get_slabmap_for_subtile(stl_num_decode_x(i), stl_num_decode_y(i));
         if (good_digger_own_fortification(creatng, target_slab))
         {
             // A previously selected tile may have been reinforced or changed owner.
-            if (cctrl->instance_id == CrInst_TUNNEL)
-                clear_creature_instance(creatng);
-            initialise_wallhugging_path_from_to(&cctrl->navi, &creatng->mappos, pos);
-            cctrl->navi.pos_next = creatng->mappos;
-            creature_set_speed(creatng, 0);
+            tunneller_replan(creatng,pos,"protected own fortified wall");
             return 0;
         }
         if (cctrl->navi.second_colliding_block != i)
@@ -1434,51 +1493,25 @@ long creature_tunnel_to(struct Thing *creatng, struct Coord3d *pos, short speed)
             MapSubtlCoord stl_x = stl_num_decode_x(cctrl->navi.first_colliding_block);
             MapSubtlCoord stl_y = stl_num_decode_y(cctrl->navi.first_colliding_block);
             struct SlabMap* slb = get_slabmap_for_subtile(stl_x, stl_y);
-            if ( (slabmap_owner(slb) == creatng->owner) || (slb->kind == SlbT_EARTH || (slb->kind == SlbT_TORCHDIRT)) ) { // if this is false, that means the current tile must have changed to an undiggable wall
+            if (!slabmap_block_invalid(slb) && !good_digger_own_fortification(creatng,slb) &&
+                ((slabmap_owner(slb) == creatng->owner) || slb->kind == SlbT_EARTH || slb->kind == SlbT_TORCHDIRT))
                 set_creature_instance(creatng, CrInst_TUNNEL, 0, 0);
-            }
-        else {
-            return 1;
-        }
+            else
+                tunneller_replan(creatng,pos,"undiggable obstruction");
+            creature_set_speed(creatng,0);
+            return 0;
         }
     }
     MapCoordDelta dist = get_2d_distance(&creatng->mappos, &cctrl->navi.pos_next);
+    if (dist > 768 || tunneller_stalled(creatng,pos,cctrl->instance_id == CrInst_TUNNEL))
+    {
+        tunneller_replan(creatng,pos,"no progress or invalid next step");
+        return 0;
+    }
     if (dist <= 16)
     {
         creature_turn_to_face_angle(creatng, cctrl->navi.angle);
         creature_set_speed(creatng, 0);
-        return 0;
-    }
-    if (dist > 768)
-    {
-        if (creature_choose_random_destination_on_valid_adjacent_slab(creatng))
-        {
-            creatng->continue_state = CrSt_TunnellerDoingNothing;
-        }
-        ERRORLOG("Move %s index %d to (%d,%d) reset - wallhug distance %d too large",thing_model_name(creatng),(int)creatng->index,(int)pos->x.stl.num,(int)pos->y.stl.num,(int)dist);
-        return 0;
-    }
-    // If the tunneler tries to tunnel the same distance for 150 times, he must be stuck. So push him.
-    static struct TunnelDistance tunnel;
-    tunnel.creatid = creatng->index;
-    tunnel.newdist = dist;
-    static unsigned long identical[CREATURES_COUNT];
-    if (tunnel.olddist == tunnel.newdist)
-    {
-        identical[creatng->ccontrol_idx] += 1;
-    }
-    else
-    {
-        tunnel.olddist = tunnel.newdist;
-        identical[creatng->ccontrol_idx] = 0;
-    }
-    if ( identical[creatng->ccontrol_idx] >= 150)
-    {
-        if (creature_choose_random_destination_on_valid_adjacent_slab(creatng))
-        {
-            creatng->continue_state = CrSt_TunnellerDoingNothing;
-            ERRORLOG("%s index %d stuck - attempt %lu to dislodge",thing_model_name(creatng),(int)creatng->index,identical[creatng->ccontrol_idx]-149);
-        }
         return 0;
     }
     if (creature_turn_to_face(creatng, &cctrl->navi.pos_next) > 0)
@@ -1522,8 +1555,9 @@ short tunnelling(struct Thing *creatng)
     // Once per 128 turns, check if we've done digging and can now walk to the place
     if (((get_gameturn() + creatng->index) & 0x7F) == 0)
     {
-        if (creature_can_navigate_to(creatng, pos, NavRtF_Default))
+        if (creatng->active_state == CrSt_Tunnelling && setup_person_move_to_coord(creatng, pos, NavRtF_Default))
         {
+            creatng->continue_state = CrSt_TunnellerDoingNothing;
             SYNCDBG(7,"The %s index %d can now walk to (%d,%d), no need to tunnel",thing_model_name(creatng),(int)creatng->index,(int)pos->x.stl.num,(int)pos->y.stl.num);
             return 1;
         }

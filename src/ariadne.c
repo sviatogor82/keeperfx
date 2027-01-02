@@ -1715,7 +1715,14 @@ void creature_radius_set(long radius)
     EdgeFit = RadiusEdgeFit[radius];
 }
 
-static void set_nearpoint(long tri_id, long cor_id, long dstx, long dsty, int32_t *px, int32_t *py)
+static TbBool nearpoint_cell_solid(long x, long y)
+{
+    return LastTriangulatedMap == NULL || x < 0 || y < 0 ||
+        x >= game.navigation_map_size_x || y >= game.navigation_map_size_y ||
+        (LastTriangulatedMap[navmap_tile_number(x,y)] & TriangleFlag_All) == TriangleFlag_All;
+}
+
+static TbBool set_nearpoint(long tri_id, long cor_id, int32_t *px, int32_t *py)
 {
     static struct QuadrantOffset qdrnt_offs[] = {
        {   0,   0},{ 128, 128},{-128, 128},{   0, 128},
@@ -1724,18 +1731,13 @@ static void set_nearpoint(long tri_id, long cor_id, long dstx, long dsty, int32_
        {   0,-128},{ 128,-128},{-128,-128},{   0,   0},
     };
 
-    struct Point *pt1;
-    pt1 = get_triangle_point(tri_id,cor_id);
-    unsigned int tngflags;
-    tngflags = 0;
-    if ((LastTriangulatedMap[256 * (pt1->y-1) + (pt1->x-1)] & TriangleFlag_All) == TriangleFlag_All)
-      tngflags = TriangleFlag_TopLeft;
-    if ((LastTriangulatedMap[256 * (pt1->y-1) + (pt1->x)]   & TriangleFlag_All) == TriangleFlag_All)
-      tngflags |= TriangleFlag_TopRight;
-    if ((LastTriangulatedMap[256 * (pt1->y)   + (pt1->x-1)] & TriangleFlag_All) == TriangleFlag_All)
-      tngflags |= TriangleFlag_BottomLeft;
-    if ((LastTriangulatedMap[256 * (pt1->y)   + (pt1->x)]   & TriangleFlag_All) == TriangleFlag_All)
-      tngflags |= TriangleFlag_BottomRight;
+    struct Point *pt1 = get_triangle_point(tri_id,cor_id);
+    if (point_is_invalid(pt1)) return false;
+    unsigned int tngflags = 0;
+    if (nearpoint_cell_solid(pt1->x-1, pt1->y-1)) tngflags |= TriangleFlag_TopLeft;
+    if (nearpoint_cell_solid(pt1->x, pt1->y-1)) tngflags |= TriangleFlag_TopRight;
+    if (nearpoint_cell_solid(pt1->x-1, pt1->y)) tngflags |= TriangleFlag_BottomLeft;
+    if (nearpoint_cell_solid(pt1->x, pt1->y)) tngflags |= TriangleFlag_BottomRight;
     struct Point *pt2;
     switch (tngflags)
     {
@@ -1754,110 +1756,73 @@ static void set_nearpoint(long tri_id, long cor_id, long dstx, long dsty, int32_
             tngflags |= TriangleFlag_BottomLeft;
         break;
     case TriangleFlag_All:
-        ERRORLOG("solid");
-        break;
+        return false;
     }
-    *px = (pt1->x << 8) + qdrnt_offs[tngflags].x;
-    *py = (pt1->y << 8) + qdrnt_offs[tngflags].y;
+    int32_t x = pt1->x * COORD_PER_STL + qdrnt_offs[tngflags].x;
+    int32_t y = pt1->y * COORD_PER_STL + qdrnt_offs[tngflags].y;
+    if (x < 0 || y < 0 || nearpoint_cell_solid(x / COORD_PER_STL, y / COORD_PER_STL))
+        return false;
+    *px = x;
+    *py = y;
+    return true;
 }
 
-void nearest_search_f(long sizexy, long srcx, long srcy, long dstx, long dsty, int32_t *px, int32_t *py, const char *func_name)
+TbBool nearest_search_f(long sizexy, long srcx, long srcy, long dstx, long dsty, int32_t *px, int32_t *py, const char *func_name)
 {
+    *px = srcx;
+    *py = srcy;
+    if (srcx < 0 || srcy < 0 || dstx < 0 || dsty < 0 ||
+        srcx / COORD_PER_STL >= game.navigation_map_size_x || srcy / COORD_PER_STL >= game.navigation_map_size_y ||
+        dstx / COORD_PER_STL >= game.navigation_map_size_x || dsty / COORD_PER_STL >= game.navigation_map_size_y)
+        return false;
     creature_radius_set(sizexy+1);
     tags_init();
-    long tri1_id;
-    long tri2_id;
-    tri1_id = triangle_findSE8(srcx, srcy);
-    tri2_id = triangle_findSE8(dstx, dsty);
+    long tri1_id = triangle_findSE8(srcx, srcy);
+    long tri2_id = triangle_findSE8(dstx, dsty);
+    if (tri1_id < 0 || tri1_id >= TRIANLGLES_COUNT ||
+        Triangles[tri1_id].tree_alt == NAV_COL_UNSET || (Triangles[tri1_id].tree_alt & 0xF) == 15)
+        return false;
+    TbBool destination_open = !nearpoint_cell_solid(dstx / COORD_PER_STL, dsty / COORD_PER_STL);
     region_store_init();
     store_current_tag(tri1_id);
     region_put(tri1_id);
-    if (tri2_id == tri1_id)
-    {
-        *px = dstx;
-        *py = dsty;
-        return;
-    }
-    long seltri_id;
-    int selcor_id;
-    long min_dist;
-    signed int cor_id;
-    seltri_id = 0;
-    selcor_id = 0;
-    min_dist = INT32_MAX;
-    for (cor_id = 0; cor_id < 3; cor_id++)
-    {
-        int pt_id;
-        pt_id = Triangles[tri1_id].points[cor_id];
-        long diff_x;
-        long diff_y;
-        diff_x = ((ari_Points[pt_id].x << 8) - dstx) >> 5;
-        diff_y = ((ari_Points[pt_id].y << 8) - dsty) >> 5;
-        long dist;
-        dist = diff_x * diff_x + diff_y * diff_y;
-        if (min_dist > dist)
-        {
-          min_dist = dist;
-          seltri_id = tri1_id;
-          selcor_id = cor_id;
-        }
-    }
+    int64_t min_dist = INT64_MAX;
     while (1)
     {
-        int regn;
-        regn = region_get();
-        if (regn == -1)
+        int regn = region_get();
+        if (regn == -1) break;
+        struct Triangle *tri = &Triangles[regn];
+        if (destination_open && regn == tri2_id)
         {
-            if ((Triangles[seltri_id].tree_alt & 0xF) == 15) {
-                ERRORLOG("%s: non navigable found",func_name);
-            }
-            break;
+            *px = dstx;
+            *py = dsty;
+            return true;
         }
-        struct Triangle *tri;
-        tri = &Triangles[regn];
-        unsigned int ncor1;
-        for (ncor1=0; ncor1 < 3; ncor1++)
+        for (int cor = 0; cor < 3; ++cor)
         {
-            long ntri;
-            ntri = tri->tags[ncor1];
-            if ((ntri != -1) && !is_current_tag(ntri))
+            int32_t x, y;
+            if (!set_nearpoint(regn, cor, &x, &y)) continue;
+            int64_t dx = (int64_t)x - dstx, dy = (int64_t)y - dsty;
+            int64_t dist = dx*dx + dy*dy;
+            if (dist < min_dist)
             {
-                if ((Triangles[ntri].tree_alt & 0xF) != 15)
-                {
-                    if (fits_thro(regn, ncor1))
-                    {
-                        store_current_tag(ntri);
-                        region_put(ntri);
-                        if (tri2_id == ntri)
-                        {
-                            *px = dstx;
-                            *py = dsty;
-                            return;
-                        }
-                        unsigned int ncor2;
-                        for (ncor2=0; ncor2 < 3; ncor2++)
-                        {
-                            int pt_id;
-                            long diff_x;
-                            long diff_y;
-                            pt_id = Triangles[ntri].points[ncor2];
-                            diff_x = ((ari_Points[pt_id].x << 8) - dstx) >> 5;
-                            diff_y = ((ari_Points[pt_id].y << 8) - dsty) >> 5;
-                            int dist;
-                            dist = diff_x * diff_x + diff_y * diff_y;
-                            if (min_dist > dist)
-                            {
-                              min_dist = dist;
-                              seltri_id = ntri;
-                              selcor_id = ncor2;
-                            }
-                        }
-                    }
-                }
+                min_dist = dist;
+                *px = x;
+                *py = y;
+            }
+        }
+        for (unsigned int cor = 0; cor < 3; ++cor)
+        {
+            long ntri = tri->tags[cor];
+            if (ntri >= 0 && ntri < TRIANLGLES_COUNT && !is_current_tag(ntri) &&
+                Triangles[ntri].tree_alt != NAV_COL_UNSET && (Triangles[ntri].tree_alt & 0xF) != 15 && fits_thro(regn, cor))
+            {
+                store_current_tag(ntri);
+                region_put(ntri);
             }
         }
     }
-    set_nearpoint(seltri_id, selcor_id, dstx, dsty, px, py);
+    return min_dist != INT64_MAX;
 }
 
 long cost_to_start(long tri_idx)

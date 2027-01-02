@@ -1120,7 +1120,8 @@ CreatureJob find_creature_to_be_placed_in_room_for_job(struct Computer2 *comp, s
             return Job_NULL;
     }
     else
-        room = get_room_of_given_role_for_thing(thing, dungeon, get_room_role_for_job(param.secondary_number), 1);
+        room = get_room_of_given_role_for_thing(thing, dungeon, get_room_role_for_job(param.secondary_number),
+            max(get_required_room_capacity_for_job(param.secondary_number,thing->model),1));
     if (room_is_invalid(room))
         return Job_NULL;
     *roomp = room;
@@ -3343,113 +3344,127 @@ long task_pickup_for_attack(struct Computer2 *comp, struct ComputerTask *ctask)
     return CTaskRet_Unk4;
 }
 
+/* Check the exact centered cell which the computer hand will use. A random
+ * position in the room is merely a candidate, not a promise of a valid drop. */
+static TbBool computer_job_drop_point_valid(struct Computer2 *comp, struct Thing *thing,
+    struct Room *room, CreatureJob job, struct Coord3d *pos)
+{
+    MapSubtlCoord x = pos->x.stl.num, y = pos->y.stl.num;
+    if (x < 0 || y < 0 || x >= game.map_subtiles_x || y >= game.map_subtiles_y ||
+        get_room_xy(x,y)->index != room->index || is_dangerous_drop_subtile(x,y) ||
+        !can_place_thing_here(thing, x, y, comp->dungeon->owner)) return false;
+    unsigned long area = get_flags_for_job(job) & (JoKF_AssignOnAreaBorder|JoKF_AssignOnAreaCenter);
+    if (area == JoKF_AssignOnAreaBorder && !slab_is_area_outer_border(subtile_slab(x),subtile_slab(y))) return false;
+    if (area == JoKF_AssignOnAreaCenter && !slab_is_area_inner_fill(subtile_slab(x),subtile_slab(y))) return false;
+    if (!creature_can_do_job_near_position(thing,x,y,job,JobChk_None)) return false;
+    pos->x.val = subtile_coord_center(x);
+    pos->y.val = subtile_coord_center(y);
+    pos->z.val = 0;
+    pos->z.val = get_thing_height_at(thing,pos);
+    return get_ceiling_height_above_thing_at(thing,pos) > pos->z.val + thing->clipbox_size_z;
+}
+
+static TbBool computer_job_drop_position(struct Computer2 *comp, struct Thing *thing,
+    struct Room *room, CreatureJob job, struct Coord3d *pos)
+{
+    if (!room_exists(room) || room->owner != comp->dungeon->owner || job == Job_NULL ||
+        !room_role_matches(room->kind,get_room_role_for_job(job)) || room->slabs_count == 0 ||
+        !creature_can_do_job_for_player(thing,comp->dungeon->owner,job,JobChk_None)) return false;
+    if ((get_flags_for_job(job) & JoKF_NeedsCapacity) && !room_has_enough_free_capacity_for_creature_job(room,thing,job)) return false;
+    if (get_drop_position_for_creature_job_in_room(pos,room,job,thing) &&
+        computer_job_drop_point_valid(comp,thing,room,job,pos)) return true;
+    // Exhaust the intended room, never spill into adjacent rooms or pillars.
+    unsigned long slab = room->slabs_list;
+    for (unsigned long i = 0; slab != 0 && i < room->slabs_count; ++i)
+    {
+        MapSlabCoord sx = slb_num_decode_x(slab), sy = slb_num_decode_y(slab);
+        for (int sub = 0; sub < 9; ++sub)
+        {
+            pos->x.val = subtile_coord_center(slab_subtile(sx,sub % 3));
+            pos->y.val = subtile_coord_center(slab_subtile(sy,sub / 3));
+            pos->z.val = 0;
+            if (computer_job_drop_point_valid(comp,thing,room,job,pos)) return true;
+        }
+        slab = get_next_slab_number_in_room(slab);
+    }
+    return false;
+}
+
 long task_move_creature_to_room(struct Computer2 *comp, struct ComputerTask *ctask)
 {
-    struct Thing *thing;
-    struct Room *room;
+    struct Dungeon *dungeon = comp->dungeon;
+    struct Thing *thing = thing_get(comp->held_thing_idx);
     struct Coord3d pos;
-    long i;
-    struct Dungeon *dungeon;
-    dungeon = comp->dungeon;
-    room = room_get(ctask->move_to_room.room_idx1);
-    thing = thing_get(comp->held_thing_idx);
-    if (thing_exists(thing)) // We have no unit in hand
+    if (comp->tasks_did == 0) return CTaskRet_Unk4;
+    if (thing_exists(thing))
     {
-        // 2nd phase - we have specific creature and specific room index, and creature is picked up already
-        SYNCDBG(9,"Starting player %d drop",(int)dungeon->owner);
-        TbBool use_evaluated_room = (ctask->flags & ComTsk_UseEvaluatedRoom) != 0;
-        if (use_evaluated_room || room_is_invalid(room))
+        // Always use the room that was selected and checked before pickup.
+        struct Room *room = room_get(ctask->move_to_room.room_idx2);
+        TbBool evaluated = (ctask->flags & ComTsk_UseEvaluatedRoom) != 0;
+        CreatureJob job = Job_NULL;
+        if (thing_is_creature(thing) && room_exists(room) && room->owner == dungeon->owner)
         {
-            room = room_get(ctask->move_to_room.room_idx2);
-        }
-        if (use_evaluated_room && thing_is_creature(thing))
-        {
-            CreatureJob selected = research_training_room_job(room);
-            int pending[ROOMS_COUNT] = {0};
-            count_pending_research_training(dungeon, thing, pending);
-            if (selected == Job_NULL || room->owner != dungeon->owner || room->index >= ROOMS_COUNT ||
-                worker_needed_in_dungeons_room_role(dungeon, get_room_role_for_job(selected)) <= 0 ||
-                !creature_can_do_job_for_player(thing, dungeon->owner, selected, JobChk_None) ||
-                (long)room->total_capacity - room->used_capacity - pending[room->index] < max(get_required_room_capacity_for_job(selected, thing->model), 1) ||
-                any_worker_will_go_postal_on_creature_in_room(room, thing))
+            const struct CreatureModelConfig *cfg = creature_stats_get_from_thing(thing);
+            job = get_job_for_room(room->kind, JoKF_AssignComputerDrop|JoKF_AssignAreaWithinRoom, cfg->job_primary|cfg->job_secondary);
+            if (evaluated)
             {
-                computer_force_dump_held_things_on_map(comp, &dungeon->essential_pos);
-                remove_task(comp, ctask);
-                return CTaskRet_Unk0;
+                CreatureJob selected = research_training_room_job(room);
+                int pending[ROOMS_COUNT] = {0};
+                count_pending_research_training(dungeon,thing,pending);
+                if (selected == Job_NULL || room->index >= ROOMS_COUNT ||
+                    worker_needed_in_dungeons_room_role(dungeon,get_room_role_for_job(selected)) <= 0 ||
+                    (long)room->total_capacity - room->used_capacity - pending[room->index] < max(get_required_room_capacity_for_job(selected,thing->model),1) ||
+                    any_worker_will_go_postal_on_creature_in_room(room,thing)) job = Job_NULL;
+                else job = selected;
             }
-        }
-        if (thing_is_creature(thing) && room_exists(room))
-        {
-            struct CreatureModelConfig *crconf;
-            crconf = creature_stats_get_from_thing(thing);
-            CreatureJob jobpref = get_job_for_room(room->kind, JoKF_AssignComputerDrop|JoKF_AssignAreaWithinRoom, crconf->job_primary|crconf->job_secondary);
-            struct CreatureJobConfig* jobcfg = get_config_for_job(jobpref);
-            if (creature_job_player_check_func_list[jobcfg->func_plyr_check_idx] != NULL)
+            if (computer_job_drop_position(comp,thing,room,job,&pos) &&
+                computer_dump_held_things_on_map(comp,thing,&pos,CrSt_Unused) > 0)
             {
-                if (!creature_job_player_check_func_list[jobcfg->func_plyr_check_idx](thing, dungeon->owner, jobpref))
-                {
-                    SYNCDBG(13, "Cannot assign %s for %s index %d owner %d; check callback failed", creature_job_code_name(jobpref), thing_model_name(thing), (int)thing->index, (int)thing->owner);
-                    if (!use_evaluated_room && computer_dump_held_things_on_map(comp, thing, &pos, CrSt_Unused) > 0)
-                    {
-                        return CTaskRet_Unk2;
-                    }
-                } else
-                if (get_drop_position_for_creature_job_in_room(&pos, room, jobpref, thing))
-                {
-                    if (computer_dump_held_things_on_map(comp, thing, &pos, CrSt_Unused) > 0) {
-                        if (use_evaluated_room)
-                        {
-                            creature_control_get_from_thing(thing)->dropped_turn = get_gameturn();
-                            clear_flag(ctask->flags, ComTsk_UseEvaluatedRoom);
-                        }
-                        return CTaskRet_Unk2;
-                    }
-                }
-                ERRORLOG("Could not find valid position in %s %s for %s to be dropped", player_code_name(dungeon->owner), room_code_name(room->kind), thing_model_name(thing));
-            }
-        } else
-        {
-            WARNLOG("Could not move %s creature by dropping %s into %s",player_code_name(dungeon->owner),thing_model_name(thing),room_code_name(room->kind));
-        }
-        computer_force_dump_held_things_on_map(comp, &dungeon->essential_pos);
-        remove_task(comp, ctask);
-        return CTaskRet_Unk0;
-    }
-    // 1st phase - we need to find a room and a creature for pickup, and take it to hand
-    SYNCDBG(9,"Starting player %d pickup",(int)dungeon->owner);
-    i = ctask->move_to_room.repeat_num;
-    ctask->move_to_room.repeat_num--;
-    if (i <= 0)
-    {
-        remove_task(comp, ctask);
-        return CTaskRet_Unk1;
-    }
-    CreatureJob jobpref;
-    jobpref = find_creature_to_be_placed_in_room_for_job(comp, &room, &thing);
-    if (jobpref != Job_NULL)
-    {
-        //TODO CREATURE_AI try to make sure the creature will do proper activity in the room
-        //     ie. select a room tile which is far from CTA and enemies
-        ctask->move_to_room.room_idx2 = room->index;
-        clear_flag(ctask->flags, ComTsk_UseEvaluatedRoom);
-        CreatureJob current_job = research_training_room_job(get_room_creature_works_in(thing));
-        if (is_experienced_researcher(thing) && current_job != Job_NULL && current_job != jobpref &&
-            (jobpref == Job_TRAIN || jobpref == Job_RESEARCH))
-            set_flag(ctask->flags, ComTsk_UseEvaluatedRoom);
-        if (get_drop_position_for_creature_job_in_room(&pos, room, jobpref, thing))
-        {
-            if (computer_place_thing_in_power_hand(comp, thing, &pos)) {
-                SYNCDBG(9,"Player %d picked %s index %d to place in %s index %d",(int)dungeon->owner,
-                    thing_model_name(thing),(int)thing->index,room_code_name(room->kind),(int)room->index);
+                if (evaluated) creature_control_get_from_thing(thing)->dropped_turn = get_gameturn();
+                clear_flag(ctask->flags,ComTsk_UseEvaluatedRoom);
                 return CTaskRet_Unk2;
             }
         }
-        remove_task(comp, ctask);
+        // Capacity, ownership, job eligibility or geometry may change while in
+        // hand. Cancel rather than use an uninitialized position or wrong room.
+        SYNCLOG("AI room assignment cancelled after pickup: player %d, %s #%d, room %d",
+            (int)dungeon->owner,thing_model_name(thing),(int)thing->index,(int)ctask->move_to_room.room_idx2);
+        pos = thing->mappos;
+        if (!computer_dump_held_things_on_map(comp,thing,&pos,CrSt_Unused))
+            computer_force_dump_held_things_on_map(comp,&dungeon->essential_pos);
+        remove_task(comp,ctask);
         return CTaskRet_Unk0;
-      }
-      SYNCDBG(9,"No thing for player %d pickup",(int)dungeon->owner);
-      remove_task(comp, ctask);
-      return CTaskRet_Unk0;
+    }
+    if (ctask->move_to_room.repeat_num-- <= 0)
+    {
+        remove_task(comp,ctask);
+        return CTaskRet_Unk1;
+    }
+    struct Room *room = INVALID_ROOM;
+    CreatureJob job = find_creature_to_be_placed_in_room_for_job(comp,&room,&thing);
+    if (job != Job_NULL)
+    {
+        clear_flag(ctask->flags,ComTsk_UseEvaluatedRoom);
+        CreatureJob current = research_training_room_job(get_room_creature_works_in(thing));
+        if (is_experienced_researcher(thing) && current != Job_NULL && current != job &&
+            (job == Job_TRAIN || job == Job_RESEARCH)) set_flag(ctask->flags,ComTsk_UseEvaluatedRoom);
+        // A task for a specific room must not lift a creature selected for an
+        // unrelated job. The evaluated research/training exception is retained.
+        if (ctask->move_to_room.room_idx1 != 0 && !(ctask->flags & ComTsk_UseEvaluatedRoom))
+            room = room_get(ctask->move_to_room.room_idx1);
+        const struct CreatureModelConfig *cfg = creature_stats_get_from_thing(thing);
+        if (room_exists(room) &&
+            ((ctask->flags & ComTsk_UseEvaluatedRoom) ||
+                get_job_for_room(room->kind, JoKF_AssignComputerDrop|JoKF_AssignAreaWithinRoom, cfg->job_primary|cfg->job_secondary) == job) &&
+            computer_job_drop_position(comp,thing,room,job,&pos) &&
+            computer_place_thing_in_power_hand(comp,thing,&pos))
+        {
+            ctask->move_to_room.room_idx2 = room->index;
+            return CTaskRet_Unk2;
+        }
+    }
+    remove_task(comp,ctask);
+    return CTaskRet_Unk0;
 }
 
 
