@@ -1093,7 +1093,10 @@ CreatureJob find_creature_to_be_placed_in_room_for_job(struct Computer2 *comp, s
     param.secondary_number = Job_NULL; // Our filter function will update that
     filter = player_list_creature_filter_needs_to_be_placed_in_room_for_job;
     thing = get_player_list_random_creature_with_filter(dungeon->creatr_list_start, filter, &param, dungeon->owner);
-    if (thing_is_invalid(thing)) {
+    // A successful immediate action (e.g. Heal) can select a thing without
+    // selecting any room job. Do not query room capacity for Job_NULL.
+    if (thing_is_invalid(thing) || param.secondary_number == Job_NULL ||
+        get_room_role_for_job(param.secondary_number) == RoRoF_None) {
         return Job_NULL;
     }
     SYNCDBG(9,"Player %d wants to move %s index %d for job %s",(int)dungeon->owner,thing_model_name(thing),(int)thing->index,creature_job_code_name(param.secondary_number));
@@ -3356,7 +3359,18 @@ static TbBool computer_job_drop_point_valid(struct Computer2 *comp, struct Thing
     unsigned long area = get_flags_for_job(job) & (JoKF_AssignOnAreaBorder|JoKF_AssignOnAreaCenter);
     if (area == JoKF_AssignOnAreaBorder && !slab_is_area_outer_border(subtile_slab(x),subtile_slab(y))) return false;
     if (area == JoKF_AssignOnAreaCenter && !slab_is_area_inner_fill(subtile_slab(x),subtile_slab(y))) return false;
-    if (!creature_can_do_job_near_position(thing,x,y,job,JobChk_None)) return false;
+    // TAKE_SLEEP's coordinate callback checks transition from active_state.
+    // InPowerHand is a transition state, so repeating that check after a
+    // successful pickup always rejects sleep. The pre-pickup check is retained;
+    // here the job/player, room, capacity, physical position and actual hand
+    // ownership are revalidated, without asking the held thing to enter sleep.
+    if (job == Job_TAKE_SLEEP && comp->held_thing_idx == thing->index &&
+        thing->active_state == CrSt_InPowerHand &&
+        thing_is_in_computer_power_hand_list(thing,comp->dungeon->owner))
+    {
+        if (!creature_can_do_healing_sleep(thing)) return false;
+    }
+    else if (!creature_can_do_job_near_position(thing,x,y,job,JobChk_None)) return false;
     pos->x.val = subtile_coord_center(x);
     pos->y.val = subtile_coord_center(y);
     pos->z.val = 0;
@@ -3371,6 +3385,10 @@ static TbBool computer_job_drop_position(struct Computer2 *comp, struct Thing *t
         !room_role_matches(room->kind,get_room_role_for_job(job)) || room->slabs_count == 0 ||
         !creature_can_do_job_for_player(thing,comp->dungeon->owner,job,JobChk_None)) return false;
     if ((get_flags_for_job(job) & JoKF_NeedsCapacity) && !room_has_enough_free_capacity_for_creature_job(room,thing,job)) return false;
+    // Sleeping itself consumes no additional slot, but creating a new bed does.
+    if (job == Job_TAKE_SLEEP &&
+        (!creature_has_lair_room(thing) || creature_control_get_from_thing(thing)->lair_room_id != room->index) &&
+        !room_has_enough_free_capacity_for_creature_job(room,thing,job)) return false;
     if (get_drop_position_for_creature_job_in_room(pos,room,job,thing) &&
         computer_job_drop_point_valid(comp,thing,room,job,pos)) return true;
     // Exhaust the intended room, never spill into adjacent rooms or pillars.

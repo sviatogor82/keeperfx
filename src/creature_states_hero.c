@@ -49,6 +49,7 @@
 #include "gui_topmsg.h"
 #include "game_legacy.h"
 #include "map_locations.h"
+#include "player_instances.h"
 #include "post_inc.h"
 
 #ifdef __cplusplus
@@ -1422,6 +1423,112 @@ static TbBool tunneller_stalled(struct Thing *creatng, const struct Coord3d *pos
     return p->still_turns >= 150;
 }
 
+/* A deliberately optimistic slab graph: only rock and protected own hero
+ * fortifications are excluded. Doors, water, enemy walls and other terrain
+ * may give false positives, never a blocked result just because a door is
+ * temporarily closed. The actual creature must still use native navigation.
+ * Cardinal adjacency is required for a creature with nonzero physical radius;
+ * a diagonal between two blocked slabs does not make an exit. */
+static TbBool tunneller_possible_exit(const struct Thing *thing, const struct Coord3d *goal, PlayerNumber target)
+{
+    const int width = game.map_tiles_x, height = game.map_tiles_y;
+    if (width <= 0 || width > MAX_TILES_X || height <= 0 || height > MAX_TILES_Y)
+        return true; // uncertainty must not suppress a task
+    const int sx = subtile_slab(thing->mappos.x.stl.num), sy = subtile_slab(thing->mappos.y.stl.num);
+    const int gx = subtile_slab(goal->x.stl.num), gy = subtile_slab(goal->y.stl.num);
+    if (sx < 0 || sx >= width || sy < 0 || sy >= height || gx < 0 || gx >= width || gy < 0 || gy >= height)
+        return true;
+    unsigned char visited[MAX_TILES_X*MAX_TILES_Y] = {0};
+    unsigned short queue[MAX_TILES_X*MAX_TILES_Y];
+    int head = 0, tail = 0;
+    const int start = sy*width+sx;
+    visited[start] = 1;
+    queue[tail++] = start;
+    while (head < tail)
+    {
+        const int node = queue[head++];
+        const struct SlabMap *slab = get_slabmap_direct(node);
+        if (slabmap_block_invalid(slab)) return true;
+        if (node == gy*width+gx || (target >= 0 && target != thing->owner && slabmap_owner(slab) == target))
+            return true;
+        const int x = node%width, y = node/width;
+        const int next[4] = {x > 0 ? node-1 : -1, x+1 < width ? node+1 : -1,
+                             y > 0 ? node-width : -1, y+1 < height ? node+width : -1};
+        for (int i = 0; i < 4; ++i)
+        {
+            int n = next[i];
+            if (n < 0 || visited[n]) continue;
+            visited[n] = 1;
+            const struct SlabMap *neighbour = get_slabmap_direct(n);
+            if (slabmap_block_invalid(neighbour)) return true;
+            if (neighbour->kind == SlbT_ROCK || good_digger_own_fortification(thing,neighbour)) continue;
+            queue[tail++] = n;
+        }
+    }
+    return false;
+}
+
+#define TUNNEL_EXIT_RECHECK 256
+struct TunnelExitWait {
+    int32_t creation_turn;
+    GameTurn last_turn, last_probe;
+    MapCoord gx, gy;
+    MapSlabCoord sx, sy;
+    PlayerNumber target;
+    TbBool waiting;
+};
+static struct TunnelExitWait tunnel_exit_wait[CREATURES_COUNT];
+
+static TbBool tunneller_waiting_for_exit(struct Thing *thing, struct Coord3d *goal)
+{
+    if (thing->ccontrol_idx <= 0 || thing->ccontrol_idx >= CREATURES_COUNT) return false;
+    struct TunnelExitWait *w = &tunnel_exit_wait[thing->ccontrol_idx];
+    if (!w->waiting) return false;
+    const GameTurn now = get_gameturn();
+    struct CreatureControl *ctrl = creature_control_get_from_thing(thing);
+    if (thing->owner != PLAYER_GOOD || w->creation_turn != thing->creation_turn || now-w->last_turn > 1 ||
+        w->gx != goal->x.val || w->gy != goal->y.val || w->target != ctrl->party.target_plyr_idx ||
+        w->sx != subtile_slab(thing->mappos.x.stl.num) || w->sy != subtile_slab(thing->mappos.y.stl.num))
+    {
+        w->waiting = false;
+        return false;
+    }
+    w->last_turn = now;
+    if (now-w->last_probe >= TUNNEL_EXIT_RECHECK)
+    {
+        w->last_probe = now;
+        if (tunneller_possible_exit(thing,goal,w->target))
+        {
+            w->waiting = false;
+            tunnel_progress[thing->ccontrol_idx].seen = false;
+            initialise_wallhugging_path_from_to(&ctrl->navi,&thing->mappos,goal);
+            SYNCLOG("Tunneller %d: possible exit reopened; resuming tunnel task",(int)thing->index);
+            return false;
+        }
+    }
+    creature_set_speed(thing,0);
+    return true;
+}
+
+static TbBool tunneller_begin_exit_wait(struct Thing *thing, const struct Coord3d *goal)
+{
+    if (thing->owner != PLAYER_GOOD || !thing_is_creature_digger(thing) ||
+        thing->ccontrol_idx <= 0 || thing->ccontrol_idx >= CREATURES_COUNT) return false;
+    struct CreatureControl *ctrl = creature_control_get_from_thing(thing);
+    if (tunneller_possible_exit(thing,goal,ctrl->party.target_plyr_idx)) return false;
+    struct TunnelExitWait *w = &tunnel_exit_wait[thing->ccontrol_idx];
+    w->creation_turn = thing->creation_turn;
+    w->last_turn = w->last_probe = get_gameturn();
+    w->gx = goal->x.val;
+    w->gy = goal->y.val;
+    w->sx = subtile_slab(thing->mappos.x.stl.num);
+    w->sy = subtile_slab(thing->mappos.y.stl.num);
+    w->target = ctrl->party.target_plyr_idx;
+    w->waiting = true;
+    SYNCLOG("Tunneller %d: waiting for exit; route blocked by rock or own fortified walls",(int)thing->index);
+    return true;
+}
+
 static void tunneller_replan(struct Thing *creatng, struct Coord3d *pos, const char *reason)
 {
     struct CreatureControl *cctrl = creature_control_get_from_thing(creatng);
@@ -1431,6 +1538,7 @@ static void tunneller_replan(struct Thing *creatng, struct Coord3d *pos, const c
     initialise_wallhugging_path_from_to(&cctrl->navi,&creatng->mappos,pos);
     cctrl->navi.pos_next = creatng->mappos;
     creature_set_speed(creatng,0);
+    if (tunneller_begin_exit_wait(creatng,pos)) return;
     const char *outcome;
     if (setup_person_move_to_coord(creatng,pos,NavRtF_Default)) {
         creatng->continue_state = CrSt_TunnellerDoingNothing;
@@ -1539,7 +1647,10 @@ short tunnelling(struct Thing *creatng)
         internal_set_thing_state(creatng, CrSt_GoodDoingNothing);
         return 1;
     }
+    if (tunneller_waiting_for_exit(creatng,pos)) return 0;
     long move_result = creature_tunnel_to(creatng, pos, speed);
+    // Replanning may have just established that no legal exit exists.
+    if (tunneller_waiting_for_exit(creatng,pos)) return 0;
     if (move_result == 1)
     {
         internal_set_thing_state(creatng, CrSt_TunnellerDoingNothing);
