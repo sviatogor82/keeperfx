@@ -66,6 +66,11 @@ static NavRules nav_rulesA2B;
 #define NAVMAP_DOOR_PARITY   0x8000u
 static const struct Thing *physical_route_creature;
 static uint32_t route_query_revision;
+// Diagnostic build only: record the stage of a failed ordinary route.
+// This is not a game-state field and must never influence route selection.
+static const char *route_diagnostic_stage;
+static TbBool route_diagnostic_negative_hit;
+
 uint32_t ariadne_route_query_revision(void) { return route_query_revision; }
 
 // A bounded, shared cache of successful directional triangle searches. The
@@ -2281,6 +2286,7 @@ static void long_route_store(const struct RouteSearchKey *key, uint32_t hash,
 static long cached_triangle_search(long from, long to, int32_t *route, int32_t *cost,
     int radius, TbBool backward, TbBool quality, TriangleSearch search)
 {
+    route_diagnostic_negative_hit = false;
     route_cache_report_if_due();
     if (radius < CreatureRadius_Small || radius > CreatureRadius_Large ||
         nav_rulesA2B != navigation_rule_normal || from == to)
@@ -2345,6 +2351,7 @@ static long cached_triangle_search(long from, long to, int32_t *route, int32_t *
             now >= negative->turn && now - negative->turn < WORKER_NEGATIVE_CACHE_TURNS)
         {
             route_cache_stats.worker_negative_hits++;
+            route_diagnostic_negative_hit = true;
             return -1;
         }
     }
@@ -2536,6 +2543,8 @@ static long ma_triangle_route_impl(long ttriA, long ttriB, int32_t *routecost, i
         cache_radius, false, false, triangle_route_do_fwd);
     if (forward_route_length == -1)
     {
+        route_diagnostic_stage = route_diagnostic_negative_hit ?
+            "forward_negative_cache" : "forward_search";
         NAVIDBG(19,"No forward route");
         return -1;
     }
@@ -2553,6 +2562,8 @@ static long ma_triangle_route_impl(long ttriA, long ttriB, int32_t *routecost, i
         cache_radius, true, false, triangle_route_do_bak);
     if (backward_route_length == -1)
     {
+        route_diagnostic_stage = route_diagnostic_negative_hit ?
+            "backward_negative_cache" : "backward_search";
         NAVIDBG(19,"No backward route");
         tree_Bx8=tree_Ax8; tree_By8=tree_Ay8;
         tree_Ax8=tx; tree_Ay8=ty;
@@ -3780,11 +3791,42 @@ AriadneReturn ariadne_prepare_creature_route_target_reached(const struct Thing *
  * @param func_name
  * @return
  */
+// Only extra diagnostics are rate limited. Original warnings/errors remain unchanged.
+struct ScavRouteDiagnostic {
+    const char *stage;
+    GameTurn turn;
+    int32_t creation_turn;
+};
+static struct ScavRouteDiagnostic scav_route_diagnostics[THINGS_COUNT];
+static void log_scav_route_failure(const struct Thing *thing, const struct Coord3d *src,
+    const struct Coord3d *dst, AriadneRouteFlags flags, const char *func_name,
+    const char *stage, long tri_a, long tri_b)
+{
+    if (strcmp(func_name, "scavengering") != 0 || thing->index >= THINGS_COUNT) return;
+    struct ScavRouteDiagnostic *d = &scav_route_diagnostics[thing->index];
+    GameTurn now = get_gameturn();
+    if (d->stage == stage && d->creation_turn == thing->creation_turn && now >= d->turn && now-d->turn < 128) return;
+    *d = (struct ScavRouteDiagnostic){stage, now, thing->creation_turn};
+    const struct CreatureControl *cctrl = creature_control_get_from_thing(thing);
+    SYNCLOG("ScavRouteDiag stage=%s creature=%d model=%d owner=%d room=%d src=(%d,%d,%d) dst=(%d,%d,%d) flags=%u navblock=%ld navradius=%ld height=%d map=%dx%d revision=%" PRIu32 " navcolors=%04x/%04x tri=%ld/%ld tricolors=%04x/%04x regions=%ld/%ld",
+        stage, (int)thing->index, (int)thing->model, (int)thing->owner,
+        creature_control_invalid(cctrl) ? -1 : (int)cctrl->work_room_id,
+        (int)src->x.val, (int)src->y.val, (int)src->z.val, (int)dst->x.val, (int)dst->y.val, (int)dst->z.val,
+        (unsigned)flags, thing_nav_block_sizexy(thing), thing_nav_sizexy(thing)/2, (int)thing->clipbox_size_z,
+        (int)game.navigation_map_size_x, (int)game.navigation_map_size_y, route_query_revision,
+        (unsigned)get_navigation_map(src->x.stl.num,src->y.stl.num), (unsigned)get_navigation_map(dst->x.stl.num,dst->y.stl.num),
+        tri_a, tri_b, (unsigned)get_triangle_tree_alt(tri_a), (unsigned)get_triangle_tree_alt(tri_b),
+        get_triangle_region_id(tri_a), get_triangle_region_id(tri_b));
+}
+
 AriadneReturn ariadne_prepare_creature_route_to_target_f(const struct Thing *thing, struct Ariadne *arid,
     const struct Coord3d *srcpos, const struct Coord3d *dstpos, long speed, AriadneRouteFlags flags, const char *func_name)
 {
     if ((flags & AridRtF_Physical) &&
-        ariadne_worker_route_disconnected(thing,srcpos,dstpos)) return AridRet_Failed;
+        ariadne_worker_route_disconnected(thing,srcpos,dstpos)) {
+        log_scav_route_failure(thing,srcpos,dstpos,flags,func_name,"access_index",-1,-1);
+        return AridRet_Failed;
+    }
     struct Path path;
     long nav_sizexy;
     NAVIDBG(18,"%s: The %s index %d from %3d,%3d to %3d,%3d", func_name, thing_model_name(thing), (int)thing->index,
@@ -3817,6 +3859,8 @@ AriadneReturn ariadne_prepare_creature_route_to_target_f(const struct Thing *thi
     arid->endpos.y.val = dstpos->y.val;
     arid->endpos.z.val = dstpos->z.val;
     if (path.waypoints_num <= 0) {
+        log_scav_route_failure(thing,srcpos,dstpos,flags,func_name,
+            route_diagnostic_stage ? route_diagnostic_stage : "no_waypoints", tree_triA, tree_triB);
         NAVIDBG(18,"%s: Cannot find route", func_name);
         arid->total_waypoints = 0;
         arid->stored_waypoints = arid->total_waypoints;
@@ -4546,6 +4590,7 @@ void path_init8_wide_f(struct Path *path, long start_x, long start_y, long end_x
     path->finish.x = end_x;
     path->finish.y = end_y;
     path->waypoints_num = 0;
+    route_diagnostic_stage = "no_waypoints";
     tree_Ax8 = start_x;
     tree_Ay8 = start_y;
     tree_Bx8 = end_x;
@@ -4555,12 +4600,14 @@ void path_init8_wide_f(struct Path *path, long start_x, long start_y, long end_x
     tree_triB = triangle_findSE8(end_x, end_y);
     if ((tree_triA == -1) || (tree_triB == -1))
     {
+        route_diagnostic_stage = "triangle_not_found";
         ERRORLOG("%s: Boundary triangle not found: %ld -> %ld.", func_name,tree_triA,tree_triB);
         return;
     }
     NAVIDBG(19,"%s: prepared triangles %ld -> %ld", func_name,tree_triA,tree_triB);
     if (!regions_connected(tree_triA, tree_triB))
     {
+        route_diagnostic_stage = "regions_disconnected";
         NAVIDBG(9,"%s: Regions not connected, cannot trace a path.", func_name);
         return;
     }
@@ -4568,9 +4615,14 @@ void path_init8_wide_f(struct Path *path, long start_x, long start_y, long end_x
     if (physical_route_creature != NULL)
     {
         NavColour dest = get_triangle_tree_alt(tree_triB);
-        if (!physical_triangle_door_allowed(tree_triB) ||
-            ((dest & NAVMAP_UNSAFE_SURFACE) && !nav_thing_can_travel_over_lava))
+        if (!physical_triangle_door_allowed(tree_triB)) {
+            route_diagnostic_stage = "destination_door";
             return;
+        }
+        if ((dest & NAVMAP_UNSAFE_SURFACE) && !nav_thing_can_travel_over_lava) {
+            route_diagnostic_stage = "destination_lava";
+            return;
+        }
     }
     edgelen_init();
     {
@@ -4578,6 +4630,7 @@ void path_init8_wide_f(struct Path *path, long start_x, long start_y, long end_x
         creature_radius = nav_size + 1;
         if ((creature_radius < CreatureRadius_Small) || (creature_radius > CreatureRadius_Large))
         {
+            route_diagnostic_stage = "radius_out_of_range";
             ERRORLOG("%s: only radius 1..3 allowed, got %d", func_name,creature_radius);
             return;
         }
@@ -4593,6 +4646,7 @@ void path_init8_wide_f(struct Path *path, long start_x, long start_y, long end_x
         {
             path->waypoints_num = route_to_path(start_x, start_y, end_x, end_y, tree_route, tree_routelen, path, &route_dist);
             path_out_a_bit(path, tree_route);
+            if (path->waypoints_num <= 0) route_diagnostic_stage = "funnel_no_waypoints";
         }
     } else
     {

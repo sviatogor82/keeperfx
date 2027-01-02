@@ -474,18 +474,29 @@ static long unmet_worker_capacity(const struct Dungeon *dungeon, CreatureJob job
     return demand;
 }
 
+/* Keep one initial hatchery. Additional hatcheries require 3, 6, 10,
+ * 15, 21, ... completed lairs (triangular-number thresholds). */
+static long hatchery_target_for_lairs(long lairs)
+{
+    long target = 1;
+    while ((target + 1) * (target + 2) / 2 <= lairs)
+        ++target;
+    return target;
+}
+
 TbBool computer_room_needs_additional(struct Computer2 *comp, RoomKind kind)
 {
     struct Dungeon *dungeon = comp->dungeon;
     if (room_build_pending(comp, kind)) return false;
     if (computer_check_room_available(comp, kind) != IAvail_Now) return false;
+    // Never order a fourth workshop, regardless of worker or storage demand.
+    if (kind == RoK_WORKSHOP && completed_room_count(comp, kind) >= 3) return false;
     if (!dungeon_has_room(dungeon, kind)) return true;
     if (room_role_matches(kind, RoRoF_FoodStorage))
     {
         long lairs = completed_room_count(comp, RoK_LAIR);
         long gardens = completed_room_count(comp, kind);
-        // First hatchery follows the normal initial process; subsequent targets: 3, 5, 7... lairs.
-        return gardens < max(1, (lairs + 1) / 2);
+        return gardens < hatchery_target_for_lairs(lairs);
     }
     int32_t total, used;
     get_room_kind_total_and_used_capacity(dungeon, kind, &total, &used);

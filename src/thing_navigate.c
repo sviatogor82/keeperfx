@@ -155,6 +155,31 @@ static void get_nearest_navigable_point_for_thing(struct Thing *thing, struct Co
     nav_thing_can_travel_over_lava = 0;
 }
 
+// Diagnostic only. Existing failure paths and RNG are unchanged.
+struct ScavWallDiagnostic {
+    GameTurn turn;
+    int32_t creation_turn;
+    TbBool seen;
+};
+static struct ScavWallDiagnostic scav_wall_diagnostics[THINGS_COUNT];
+static void log_scav_wall_failure(const struct Thing *thing, const struct Coord3d *pos, NaviRouteFlags flags, const char *func_name)
+{
+    if (strcmp(func_name, "scavengering") != 0 || thing->index >= THINGS_COUNT) return;
+    struct ScavWallDiagnostic *d = &scav_wall_diagnostics[thing->index];
+    GameTurn now = get_gameturn();
+    if (d->seen && d->creation_turn == thing->creation_turn && now >= d->turn && now-d->turn < 128) return;
+    *d = (struct ScavWallDiagnostic){now, thing->creation_turn, true};
+    const struct CreatureControl *cctrl = creature_control_get_from_thing(thing);
+    SYNCLOG("ScavRouteDiag stage=destination_wall creature=%d model=%d owner=%d room=%d src=(%d,%d,%d) dst=(%d,%d,%d) flags=%u navblock=%ld navradius=%ld height=%d navcolors=%04x/%04x",
+        (int)thing->index,(int)thing->model,(int)thing->owner,
+        creature_control_invalid(cctrl) ? -1 : (int)cctrl->work_room_id,
+        (int)thing->mappos.x.val,(int)thing->mappos.y.val,(int)thing->mappos.z.val,
+        (int)pos->x.val,(int)pos->y.val,(int)pos->z.val,(unsigned)flags,
+        thing_nav_block_sizexy(thing),thing_nav_sizexy(thing)/2,(int)thing->clipbox_size_z,
+        (unsigned)get_navigation_map(thing->mappos.x.stl.num,thing->mappos.y.stl.num),
+        (unsigned)get_navigation_map(pos->x.stl.num,pos->y.stl.num));
+}
+
 TbBool setup_person_move_to_position_f(struct Thing *thing, MapSubtlCoord stl_x, MapSubtlCoord stl_y, NaviRouteFlags flags, const char *func_name)
 {
     SYNCDBG(18,"%s: Moving %s index %d to (%d,%d)",func_name,thing_model_name(thing),(int)thing->index,(int)stl_x,(int)stl_y);
@@ -172,6 +197,7 @@ TbBool setup_person_move_to_position_f(struct Thing *thing, MapSubtlCoord stl_x,
     }
     if (thing_in_wall_at(thing, &locpos))
     {
+        log_scav_wall_failure(thing,&locpos,flags,func_name);
         SYNCDBG(16,"%s: The %s would be trapped in wall at (%d,%d)",func_name,thing_model_name(thing),(int)stl_x,(int)stl_y);
         return false;
     }
